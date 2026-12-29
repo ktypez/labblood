@@ -17,6 +17,10 @@ SvelteKit route proxies to it with the old Node code as fallback.
 | `dashboard-stats` | `/usr/local/sbin/dashboard-stats` | `dashboard-stats.service` | `127.0.0.1:8092` | `src/routes/api/stats/+server.ts` body |
 | `thermal-guard` | `/usr/local/sbin/thermal-guard` | `thermal-guard.service` | — | bash `thermal-guard` |
 | `battery-watch` | `/usr/local/sbin/lab-battery-watch` | `lab-battery-watch.service` + watchdog timer | — | Python `lab-battery-watch` |
+| `vitals` | `/usr/local/bin/vitals` | (shim at `~/scripts/vitals.sh`) | — | bash `vitals.sh` |
+| `mem-health` | `/usr/local/bin/mem-health` | `mem-health.service` + timer | — | sh `mem-health` |
+| `vaultctl-health` | `/usr/local/bin/vaultctl-health` | `vaultctl-health.service` + timer | — | sh `vaultctl-health` |
+| `mem-git-sync` | `/usr/local/bin/mem-git-sync` | `mem-git-sync.service` + timer | — | bash `mem-git-sync` |
 
 ## Build
 
