@@ -1,0 +1,36 @@
+namespace vaultctl_health
+
+// vaultctl-health — restart the vault when it stops answering.
+// Blood port of /usr/local/bin/vaultctl-health (sh, 6 lines).
+
+fn http_ok(url: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: ["-sf", "-m", "5", "-o", "/dev/null", url.clone()],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 10_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return false }
+    out.status is std.sys.Exit.Code { code: 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if http_ok("http://127.0.0.1:8787/api/status") {
+        return 0u8
+    }
+    let _ = try { std.sys.Stdio.write_out("vaultctl-health: vault not answering; restarting\n")? } catch { _ => () }
+    let cmd = std.sys.Command {
+        program: "systemctl",
+        args: ["restart", "vaultctl"],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 60_000_000_000u64,
+    }
+    let _ = try { std.sys.Process.run_status(cmd)? } catch { _ => return 1u8 }
+    0u8
+}

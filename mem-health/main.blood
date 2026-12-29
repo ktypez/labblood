@@ -1,0 +1,59 @@
+namespace mem_health
+
+// mem-health — restart the shared mem wiki if it stops answering.
+// Blood port of /usr/local/bin/mem-health (sh, 12 lines).
+
+fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    .Some(raw.trim().clone())
+}
+
+fn http_ok(url: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: ["-sf", "-m", "5", "-o", "/dev/null", url.clone()],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 10_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return false }
+    out.status is std.sys.Exit.Code { code: 0 }
+}
+
+fn listen_addr() -> str needs { std.sys.Env } {
+    let raw = std.sys.Env.var("MEM_LISTEN_ADDR") ?? ""
+    let t = raw.trim()
+    if t.is_empty() {
+        return "127.0.0.1:3200".clone()
+    }
+    let colon = try { t.rfind(":")? } catch { _ => return "127.0.0.1:3200".clone() }
+    let host = t[0..colon].trim()
+    let port = t[colon + 1..].trim()
+    let h = if host.is_empty() || host == "0.0.0.0" || host == "::" || host == "[::]" {
+        "127.0.0.1".clone()
+    } else {
+        host.clone()
+    }
+    "${h}:${port}"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let addr = listen_addr()
+    if http_ok("http://${addr}/health") {
+        return 0u8
+    }
+    let _ = try { std.sys.Stdio.write_out("mem-health: mem not answering on ${addr}; restarting memory.service\n")? } catch { _ => () }
+    let cmd = std.sys.Command {
+        program: "systemctl",
+        args: ["restart", "memory.service"],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 60_000_000_000u64,
+    }
+    let _ = try { std.sys.Process.run_status(cmd)? } catch { _ => return 1u8 }
+    0u8
+}

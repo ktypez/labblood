@@ -1,0 +1,194 @@
+namespace vitals
+
+// vitals — one-glance health for the lab POCO F1: wifi, cpu freq, battery,
+// temperature. Read-only. Blood port of ~/scripts/vitals.sh.
+
+fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    .Some(raw.trim().clone())
+}
+
+fn read_i64(path: str) -> Option<i64> needs { std.sys.Fs } {
+    match read_text(path) {
+        .Some(s) => {
+            let n = try { std.num.parse_i64(s)? } catch { _ => return .None }
+            .Some(n)
+        }
+        .None => .None,
+    }
+}
+
+fn run_capture(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 5_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return "".clone() }
+    out.stdout.clone()
+}
+
+fn field_after(text: str, needle: str) -> str {
+    let lines = text.lines()
+    for line in lines {
+        if line.contains(needle) {
+            let parts = split_ws(line)
+            for i in 0..parts.len() {
+                if parts[i] == needle {
+                    if i + 1u64 < parts.len() {
+                        return parts[i + 1u64].clone()
+                    }
+                }
+            }
+        }
+    }
+    "?".clone()
+}
+
+fn split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            if cur.len() > 0u64 {
+                let tok = try { std.text.from_utf8_slice(cur.view_of())? } catch { _ => "" }
+                out.push(tok)
+                cur.clear()
+            }
+        } else {
+            cur.push(b)
+        }
+        i = i + 1u64
+    }
+    if cur.len() > 0u64 {
+        let tok = try { std.text.from_utf8_slice(cur.view_of())? } catch { _ => "" }
+        out.push(tok)
+    }
+    out
+}
+
+fn hottest() -> (str, i64) needs { std.sys.Fs } {
+    let dir = "/sys/class/thermal"
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return ("?".clone(), 0i64) }
+    let max: i64 = 0i64
+    let name = "?".clone()
+    for e in entries {
+        if !e.name.starts_with("thermal_zone") {
+            continue
+        }
+        let base = "${dir}/${e.name}"
+        let v = read_i64("${base}/temp") ?? 0i64
+        if v > max {
+            max = v
+            name = read_text("${base}/type") ?? "?".clone()
+        }
+    }
+    (name, max)
+}
+
+fn format_tenths(tenths: i64) -> str {
+    let c = tenths / 10i64
+    let d = tenths % 10i64
+    "${c}.${d}°C"
+}
+
+fn format_temp(milli: i64) -> str {
+    let c = milli / 1000i64
+    let d = (milli % 1000i64) / 100i64
+    "${c}.${d}°C"
+}
+
+fn uptime_pretty() -> str needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/uptime")? } catch { _ => return "".clone() }
+    let parts = split_ws(text)
+    if parts.len() == 0u64 {
+        return "".clone()
+    }
+    let secs = try { std.num.parse_f64(parts[0])? } catch { _ => 0.0 }
+    let total = secs.to_i64()
+    let days = total / 86400i64
+    let hours = (total % 86400i64) / 3600i64
+    let mins = (total % 3600i64) / 60i64
+    if days > 0i64 {
+        return "${days} days, ${hours} hours, ${mins} minutes"
+    }
+    if hours > 0i64 {
+        return "${hours} hours, ${mins} minutes"
+    }
+    "${mins} minutes"
+}
+
+fn load1() -> str needs { std.sys.Fs } {
+    match read_text("/proc/loadavg") {
+        .Some(s) => {
+            let parts = split_ws(s)
+            if parts.len() > 0u64 { parts[0].clone() } else { "?".clone() }
+        }
+        .None => "?".clone(),
+    }
+}
+
+fn kernel() -> str needs { std.sys.Fs } {
+    // uname -r via /proc/sys/kernel/osrelease
+    match read_text("/proc/sys/kernel/osrelease") {
+        .Some(s) => s,
+        .None => "?".clone(),
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let out = "kernel ${kernel()} · up ${uptime_pretty()} · load ${load1()}\n"
+
+    // --- wifi ---
+    if std.sys.Fs.exists("/sys/class/net/wlan0") ?? false {
+        let info = run_capture("/sbin/iw".clone(), ["dev".clone(), "wlan0".clone(), "info".clone()])
+        let link = run_capture("/sbin/iw".clone(), ["dev".clone(), "wlan0".clone(), "link".clone()])
+        let ssid = field_after(info, "ssid")
+        let sig = field_after(link, "signal:")
+        let ch = field_after(info, "channel")
+        let ipv4 = run_capture("ip".clone(), ["-4".clone(), "-br".clone(), "addr".clone(), "show".clone(), "wlan0".clone()])
+        let addr = split_ws(ipv4.trim())
+        let ip = if addr.len() >= 3u64 { addr[2].clone() } else { "no-ip".clone() }
+        out.push("wifi   ${ssid}  ${sig} dBm  ch${ch}  ${ip}\n")
+    } else {
+        out.push("wifi   no wlan0\n")
+    }
+
+    // --- cpu ---
+    let labels = ["little", "big"]
+    let policies = ["/sys/devices/system/cpu/cpufreq/policy0", "/sys/devices/system/cpu/cpufreq/policy4"]
+    for i in 0..2u64 {
+        let p = policies[i]
+        if !(std.sys.Fs.exists(p) ?? false) {
+            continue
+        }
+        let cur = read_i64("${p}/scaling_cur_freq") ?? 0i64
+        let max = read_i64("${p}/scaling_max_freq") ?? 0i64
+        let gov = read_text("${p}/scaling_governor") ?? "?".clone()
+        out.push("cpu ${labels[i]} ${cur / 1000i64} MHz (cap ${max / 1000i64}) gov=${gov}\n")
+    }
+
+    // --- battery ---
+    let batt = "/sys/class/power_supply/qcom-battery"
+    if std.sys.Fs.exists(batt) ?? false {
+        let cap = read_i64("${batt}/capacity") ?? 0i64
+        let status = read_text("${batt}/status") ?? "?".clone()
+        let current = (read_i64("${batt}/current_now") ?? 0i64) / 1000i64
+        let temp = read_i64("${batt}/temp") ?? 0i64
+        let health = read_text("/sys/class/power_supply/pmi8998-charger/health") ?? "?".clone()
+        out.push("batt   ${cap}%  ${status}  ${current} mA  ${format_tenths(temp)}  health=${health}\n")
+    }
+
+    // --- temperature ---
+    let (name, milli) = hottest()
+    let guard = run_capture("systemctl".clone(), ["is-active".clone(), "thermal-guard".clone()])
+    out.push("temp   hottest ${name} ${format_temp(milli)}   guard=${guard.trim()}\n")
+
+    std.sys.Stdio.write_out(out)?
+}

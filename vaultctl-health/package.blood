@@ -1,0 +1,5 @@
+Package {
+    name: "vaultctl_health"
+    version: "0.1.0"
+    entry: "vaultctl_health.main"
+}

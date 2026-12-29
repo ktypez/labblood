@@ -1,0 +1,5 @@
+Package {
+    name: "mem_health"
+    version: "0.1.0"
+    entry: "mem_health.main"
+}
