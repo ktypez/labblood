@@ -2,7 +2,8 @@
 
 Blood rewrites of the small system tools that run on the lab POCO F1
 (`192.168.1.47`, postmarketOS aarch64). Each service keeps the original
-behaviour and data files so the Python/bash version remains a rollback.
+behaviour and data files. The Python/bash originals were removed after the
+rollback window; earlier revisions are in git history where they exist.
 
 The dashboard **web UI stays SvelteKit** (`~/projects/dashboard`). Blood owns
 the backend: `/api/stats` now comes from `dashboard-stats.service`, and the
@@ -12,10 +13,10 @@ SvelteKit route proxies to it with the old Node code as fallback.
 
 | Package | Binary (installed) | Service | Port | Replaces |
 |---|---|---|---|---|
-| `device-status` | `/usr/local/sbin/device-status-api` | `device-status-api.service` | `0.0.0.0:8090` | `/usr/local/sbin/device-status-api.py` |
+| `device-status` | `/usr/local/sbin/device-status-api` | `device-status-api.service` | `0.0.0.0:8090` | Python `device-status-api` |
 | `dashboard-stats` | `/usr/local/sbin/dashboard-stats` | `dashboard-stats.service` | `127.0.0.1:8092` | `src/routes/api/stats/+server.ts` body |
-| `thermal-guard` | `/usr/local/sbin/thermal-guard` | `thermal-guard.service` | — | `/usr/local/sbin/thermal-guard.bash` |
-| `battery-watch` | `/usr/local/sbin/lab-battery-watch` | `lab-battery-watch.service` + watchdog timer | — | `/usr/local/sbin/lab-battery-watch.py` |
+| `thermal-guard` | `/usr/local/sbin/thermal-guard` | `thermal-guard.service` | — | bash `thermal-guard` |
+| `battery-watch` | `/usr/local/sbin/lab-battery-watch` | `lab-battery-watch.service` + watchdog timer | — | Python `lab-battery-watch` |
 
 ## Build
 
@@ -31,28 +32,31 @@ cd thermal-guard    && blood build --release -o thermal-guard
 cd battery-watch    && blood build --release -o battery-watch
 ```
 
-## Deploy / rollback
+## Deploy
 
-Each service has `deploy/install-*.sh` (staged: keep the old file as a backup,
-stop, install, start, health check) and `deploy/rollback-*.sh`:
+Each service has `deploy/install-*.sh` (stop, install, start, health check):
 
 ```sh
-deploy/install.sh                  # device-status-api (rollback: deploy/rollback.sh)
+deploy/install.sh                  # device-status-api
 deploy/install-dashboard-stats.sh  # dashboard-stats + dashboard restart
-deploy/install-thermal-guard.sh    # thermal-guard (rollback: deploy/rollback-thermal-guard.sh)
-deploy/install-battery-watch.sh    # battery-watch + watchdog unit (rollback: deploy/rollback-battery-watch.sh)
+deploy/install-thermal-guard.sh    # thermal-guard
+deploy/install-battery-watch.sh    # battery-watch + watchdog unit
 ```
 
-Backups kept on the host: `device-status-api.py`, `thermal-guard.bash`,
-`lab-battery-watch.py`, `lab-battery-watch.service.bak-blood`,
-`lab-battery-watchdog.service.bak-blood`.
+The Python/bash backups were removed after the rollback window. To go back,
+restore the previous Blood build from git and reinstall, or re-apply the
+original source if kept elsewhere.
 
-## Parity checks
+## Smoke checks
+
+The Python/bash reference implementations were removed, so the checks now
+verify the Blood services on their own:
 
 ```sh
-scripts/parity.sh           # device-status: health, auth, JSON key set (needs the token file)
-scripts/thermal-parity.sh   # thermal-guard: caps for 5 temperatures + status verdict on a fixture tree
-scripts/battery-parity.sh   # battery-watch: status + watchdog no-token path (read-only)
+scripts/smoke-device-status.sh    # /health, auth, JSON shape (needs the token file)
+scripts/smoke-dashboard-stats.sh  # /health, /api/stats JSON shape
+scripts/smoke-thermal-guard.sh    # caps for 4 temperatures + --status on a fixture tree
+scripts/smoke-battery-watch.sh    # status line + watchdog no-token path (read-only)
 ```
 
 ## Notes
