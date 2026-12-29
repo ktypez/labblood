@@ -1,0 +1,558 @@
+namespace thermal_guard
+
+// thermal-guard — userspace thermal governor for the fanless SDM845 lab POCO F1.
+// Blood port of /usr/local/sbin/thermal-guard (bash, 369 lines).
+//
+// Same policy tables, hysteresis, tier caps, sysfs reads/writes, log lines and
+// flags. Keeps the safety behavior: holds the current tier when no silicon zone
+// is readable, restores tier 0 on start and on SIGINT/SIGTERM/SIGHUP, never
+// raises scaling_max_freq above the tier cap.
+//
+// Flags: --once --status --alert --env FILE --alert-state FILE --root DIR
+//        --interval N --log FILE --pidfile FILE  -h|--help
+
+pub const TIER_LABEL: [str; 4] = ["nominal", "warm", "hot", "critical"]
+pub const TIER_ENTER: [i64; 4] = [0i64, 68000i64, 75000i64, 82000i64]
+pub const TIER_RELEASE: [i64; 4] = [0i64, 63000i64, 70000i64, 77000i64]
+pub const TIER_LITTLE: [u64; 4] = [1420800u64, 1324800u64, 1132800u64, 979200u64]
+pub const TIER_BIG: [u64; 4] = [1612800u64, 1459200u64, 1286400u64, 1056000u64]
+pub const TOP_TIER: u64 = 3u64
+pub const WARN_TEMP: i64 = 95000i64
+pub const ALERT_COOLDOWN_S: i64 = 1800i64
+
+pub struct Config {
+    root: str = "/sys",
+    interval: u64 = 5u64,
+    pidfile: str = "/run/thermal-guard.pid",
+    logfile: str = "/var/log/thermal-guard.log",
+    once: bool = false,
+    status: bool = false,
+    alert: bool = false,
+    env_file: str = "/etc/overwatch/env",
+    alert_state: str = "/run/thermal-guard.alert",
+}
+
+pub struct Hot {
+    temp: i64,
+    found: bool,
+    kind: str,
+}
+
+pub struct AlertTarget {
+    token: str = "",
+    chat: str = "409090727",
+    thread: str = "",
+    loaded: bool = false,
+}
+
+fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    .Some(raw)
+}
+
+fn read_i64(path: str) -> Option<i64> needs { std.sys.Fs } {
+    match read_text(path) {
+        .Some(raw) => {
+            let t = raw.trim()
+            let n = try { std.num.parse_i64(t)? } catch { _ => return .None }
+            .Some(n)
+        }
+        .None => .None,
+    }
+}
+
+fn read_u64(path: str) -> Option<u64> needs { std.sys.Fs } {
+    match read_text(path) {
+        .Some(raw) => {
+            let t = raw.trim()
+            let n = try { std.num.parse_u64(t)? } catch { _ => return .None }
+            .Some(n)
+        }
+        .None => .None,
+    }
+}
+
+// now_local formats the wall clock in the host's local zone (the bash guard's
+// date '+%F %T' used local time).
+fn now_utc() -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let off_s = try { std.sys.Clock.zone_offset(wall)? } catch { _ => 0i64 }
+    let local = std.time.Timestamp { ns: wall.ns + off_s * 1_000_000_000i64 }
+    let ts = std.time.format_rfc3339(local)
+    if ts.len() >= 19 {
+        let head = ts[0..19].clone()
+        return head.replace("T", " ").clone()
+    }
+    ts
+}
+
+fn log(cfg: Config, msg: str) needs { std.sys.Fs, std.sys.Clock } {
+    if cfg.logfile.is_empty() {
+        return
+    }
+    let line = "${now_utc()} ${msg}\n"
+    let cur = read_text(cfg.logfile) ?? "".clone()
+    let _ = try { std.sys.write_text(cfg.logfile, "${cur}${line}")? } catch { _ => () }
+}
+
+fn warn(cfg: Config, msg: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${now_utc()} thermal-guard: ${msg}\n")? } catch { _ => () }
+    log(cfg, "WARN ${msg}")
+}
+
+fn is_silicon_zone(typ: str) -> bool {
+    if typ.starts_with("gpu") && typ.ends_with("-thermal") {
+        return true
+    }
+    if typ.starts_with("cpu") && typ.ends_with("-thermal") {
+        // cpu<N>-thermal
+        let mid = typ["cpu".len()..typ.len() - "-thermal".len()]
+        if mid.len() > 0u64 {
+            let all_digits = true
+            for i in 0..mid.len() {
+                let b = mid.byte(i)
+                if b < 48u8 || b > 57u8 {
+                    all_digits = false
+                    break
+                }
+            }
+            if all_digits {
+                return true
+            }
+        }
+    }
+    if typ.starts_with("cluster") && typ.ends_with("-thermal") {
+        let mid = typ["cluster".len()..typ.len() - "-thermal".len()]
+        if mid.len() > 0u64 {
+            let all_digits = true
+            for i in 0..mid.len() {
+                let b = mid.byte(i)
+                if b < 48u8 || b > 57u8 {
+                    all_digits = false
+                    break
+                }
+            }
+            if all_digits {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn hot_scan(cfg: Config) -> Hot needs { std.sys.Fs } {
+    let dir = "${cfg.root}/class/thermal"
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return Hot { temp: -1i64, found: false, kind: "".clone() } }
+    let max: i64 = -1i64
+    let max_type = "".clone()
+    let found = false
+    for e in entries {
+        if !e.name.starts_with("thermal_zone") {
+            continue
+        }
+        let base = "${dir}/${e.name}"
+        let typ = match read_text("${base}/type") {
+            .Some(t) => t.trim().clone(),
+            .None => continue,
+        }
+        if !is_silicon_zone(typ) {
+            continue
+        }
+        let val = read_i64("${base}/temp") ?? continue
+        if val > max {
+            max = val
+            max_type = typ
+            found = true
+        }
+    }
+    Hot { temp: max, found, kind: max_type }
+}
+
+pub struct Policies {
+    little: str = "",
+    big: str = "",
+}
+
+fn resolve_policies(cfg: Config) -> Policies needs { std.sys.Fs } {
+    let dir = "${cfg.root}/devices/system/cpu/cpufreq"
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return Policies { little: "", big: "" } }
+    let best_max: u64 = 0u64
+    let best_dir = "".clone()
+    let worst_max: u64 = 99999999u64
+    let worst_dir = "".clone()
+    for e in entries {
+        if !e.name.starts_with("policy") {
+            continue
+        }
+        let p = "${dir}/${e.name}"
+        let v = read_u64("${p}/cpuinfo_max_freq") ?? continue
+        if v > best_max {
+            best_max = v
+            best_dir = p.clone()
+        }
+        if v < worst_max {
+            worst_max = v
+            worst_dir = p.clone()
+        }
+    }
+    Policies { little: worst_dir, big: best_dir }
+}
+
+fn snap_down(dir: str, want: u64) -> u64 needs { std.sys.Fs } {
+    let text = match read_text("${dir}/scaling_available_frequencies") {
+        .Some(t) => t,
+        .None => return want,
+    }
+    let best: u64 = 0u64
+    for tok in split_ws(text) {
+        let v = try { std.num.parse_u64(tok)? } catch { _ => continue }
+        if v <= want && v > best {
+            best = v
+        }
+    }
+    if best > 0u64 { best } else { want }
+}
+
+fn split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            if cur.len() > 0u64 {
+                let tok = try { std.text.from_utf8_slice(cur.view_of())? } catch { _ => "" }
+                out.push(tok)
+                cur.clear()
+            }
+        } else {
+            cur.push(b)
+        }
+        i = i + 1u64
+    }
+    if cur.len() > 0u64 {
+        let tok = try { std.text.from_utf8_slice(cur.view_of())? } catch { _ => "" }
+        out.push(tok)
+    }
+    out
+}
+
+fn set_max(cfg: Config, dir: str, label: str, want: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if dir.is_empty() {
+        return false
+    }
+    let f = "${dir}/scaling_max_freq"
+    let target = snap_down(dir, want)
+    let cur = read_u64(f)
+    if cur is .Some(c) && c == target {
+        return true
+    }
+    let cur_s = match cur {
+        .Some(c) => "${c}",
+        .None => "?".clone(),
+    }
+    let _ = try { std.sys.write_text(f, "${target}\n")? } catch { _ => {
+        warn(cfg, "${label}: failed to write ${target} to ${f}")
+        return false
+    } }
+    log(cfg, "${label} max ${cur_s} -> ${target} kHz")
+    true
+}
+
+fn apply_tier(cfg: Config, pol: Policies, tier: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let _ = set_max(cfg, pol.little, "little", TIER_LITTLE[tier])
+    let _ = set_max(cfg, pol.big, "big", TIER_BIG[tier])
+}
+
+fn next_tier(temp: i64, tier: u64) -> u64 {
+    let t = tier
+    while t < TOP_TIER && temp >= TIER_ENTER[t + 1u64] {
+        t = t + 1u64
+    }
+    while t > 0u64 && temp < TIER_RELEASE[t] {
+        t = t - 1u64
+    }
+    t
+}
+
+fn load_env_file(path: str) -> (str, str, str) needs { std.sys.Fs } {
+    let text = match read_text(path) {
+        .Some(t) => t,
+        .None => return ("".clone(), "409090727".clone(), "".clone()),
+    }
+    let token = "".clone()
+    let chat = "409090727".clone()
+    let thread = "".clone()
+    for line in text.lines() {
+        let l = line.trim()
+        if l.is_empty() || l.starts_with("#") {
+            continue
+        }
+        let eq = try { l.find("=")? } catch { _ => continue }
+        let k = l[0..eq].trim()
+        let v = l[eq + 1..].trim().clone()
+        if v.starts_with("\"") && v.ends_with("\"") && v.len() >= 2u64 {
+            v = v[1..v.len() - 1].clone()
+        } else if v.starts_with("'") && v.ends_with("'") && v.len() >= 2u64 {
+            v = v[1..v.len() - 1].clone()
+        }
+        if k == "TELEGRAM_BOT_TOKEN" {
+            token = v
+        } else if k == "TELEGRAM_HOME_CHANNEL_THREAD_ID" {
+            if !v.is_empty() {
+                chat = v.clone()
+                thread = v
+            }
+        }
+    }
+    (token, chat, thread)
+}
+
+fn alert_send(cfg: Config, key: str, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if !cfg.alert {
+        return
+    }
+    let (token, chat, thread) = load_env_file(cfg.env_file)
+    if token.is_empty() {
+        log(cfg, "alert skipped: no TELEGRAM_BOT_TOKEN in ${cfg.env_file}")
+        return
+    }
+    let now = (std.sys.Clock.now() / 1_000_000_000u64).to_i64()
+    let last: i64 = 0i64
+    match read_text(cfg.alert_state) {
+        .Some(t) => {
+            for line in t.lines() {
+                let parts = split_ws(line)
+                if parts.len() >= 2u64 && parts[0] == key {
+                    last = try { std.num.parse_i64(parts[1])? } catch { _ => 0i64 }
+                }
+            }
+        }
+        .None => {}
+    }
+    if now - last < ALERT_COOLDOWN_S {
+        return
+    }
+    let url = "https://api.telegram.org/bot${token}/sendMessage"
+    let cmd = std.sys.Command {
+        program: "curl",
+        args: [
+            "-s", "-m", "10", "-X", "POST",
+            "--data-urlencode", "chat_id=${chat}",
+            "--data-urlencode", "message_thread_id=${thread}",
+            "--data-urlencode", "text=${text}",
+            url,
+        ],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 15_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => {
+        warn(cfg, "alert send failed: ${text}")
+        return
+    } }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+        warn(cfg, "alert send failed: ${text}")
+        return
+    }
+    // append key + now, then prune entries older than 24h (same as the bash awk pass)
+    let kept = "${key} ${now}\n".clone()
+    let cutoff = now - 86400i64
+    match read_text(cfg.alert_state) {
+        .Some(t) => {
+            for line in t.lines() {
+                let parts = split_ws(line)
+                if parts.len() >= 2u64 {
+                    let ts = try { std.num.parse_i64(parts[1])? } catch { _ => continue }
+                    if ts >= cutoff {
+                        kept = "${kept}${parts[0]} ${parts[1]}\n"
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    let _ = try { std.sys.write_text(cfg.alert_state, kept)? } catch { _ => () }
+    log(cfg, "ALERT ${key}: ${text}")
+}
+
+fn show_status(cfg: Config, pol: Policies) needs { std.sys.Fs, std.sys.Stdio } {
+    let out = "thermal-guard: root=${cfg.root} interval=${cfg.interval}s\n-- monitored zones (glob order) --\n"
+    let dir = "${cfg.root}/class/thermal"
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => Vec.new<std.sys.DirEntry>() }
+    for e in entries {
+        if !e.name.starts_with("thermal_zone") {
+            continue
+        }
+        let base = "${dir}/${e.name}"
+        let typ = match read_text("${base}/type") {
+            .Some(t) => t.trim().clone(),
+            .None => continue,
+        }
+        if !is_silicon_zone(typ) {
+            continue
+        }
+        let val = match read_i64("${base}/temp") {
+            .Some(v) => v,
+            .None => continue,
+        }
+        out.push("${typ} ${val} mC\n")
+    }
+    out.push("-- cpufreq --\n")
+    let dirs = [pol.little.clone(), pol.big.clone()]
+    let labels = ["little", "big"]
+    for i in 0..2u64 {
+        let d = dirs[i]
+        if d.is_empty() {
+            continue
+        }
+        let gov = read_text("${d}/scaling_governor") ?? "".clone()
+        let cur = read_text("${d}/scaling_cur_freq") ?? "".clone()
+        let max = read_text("${d}/scaling_max_freq") ?? "".clone()
+        out.push("${labels[i]} ${d} cur=${cur.trim()} max=${max.trim()} gov=${gov.trim()}\n")
+    }
+    out.push("-- verdict --\n")
+    let hot = hot_scan(cfg)
+    let tier = if hot.found { next_tier(hot.temp, 0u64) } else { 0u64 }
+    let kind = if hot.found { hot.kind } else { "none".clone() }
+    out.push("tier=${tier}(${TIER_LABEL[tier]}) hottest=${kind}=${hot.temp} mC\n")
+    let _ = try { std.sys.Stdio.write_out(out)? } catch { _ => () }
+}
+
+fn parse_args(args: Vec<str>) -> Result<Config, str> {
+    let cfg = Config {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--once" {
+            cfg.once = true
+        } else if a == "--status" {
+            cfg.status = true
+        } else if a == "--alert" {
+            cfg.alert = true
+        } else if a == "--env" {
+            i = i + 1u64
+            if i < args.len() { cfg.env_file = args[i].clone() } else { return .Err("--env needs a value".clone()) }
+        } else if a == "--alert-state" {
+            i = i + 1u64
+            if i < args.len() { cfg.alert_state = args[i].clone() } else { return .Err("--alert-state needs a value".clone()) }
+        } else if a == "--root" {
+            i = i + 1u64
+            if i < args.len() { cfg.root = args[i].clone() } else { return .Err("--root needs a value".clone()) }
+        } else if a == "--interval" {
+            i = i + 1u64
+            if i < args.len() {
+                let n = try { std.num.parse_u64(args[i].trim())? } catch { _ => return .Err("bad --interval".clone()) }
+                if n < 1u64 { return .Err("--interval must be >= 1".clone()) }
+                cfg.interval = n
+            } else { return .Err("--interval needs a value".clone()) }
+        } else if a == "--log" {
+            i = i + 1u64
+            if i < args.len() { cfg.logfile = args[i].clone() } else { return .Err("--log needs a value".clone()) }
+        } else if a == "--pidfile" {
+            i = i + 1u64
+            if i < args.len() { cfg.pidfile = args[i].clone() } else { return .Err("--pidfile needs a value".clone()) }
+        } else if a == "-h" || a == "--help" {
+            return .Err("HELP".clone())
+        } else {
+            return .Err("unknown argument: ${a} (try --help)".clone())
+        }
+        i = i + 1u64
+    }
+    .Ok(cfg)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
+    let args = std.os.args()
+    let cfg = match parse_args(args) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            if msg == "HELP" {
+                let _ = try { std.sys.Stdio.write_out("thermal-guard — userspace thermal governor (Blood port)\nflags: --once --status --alert --env FILE --alert-state FILE --root DIR --interval N --log FILE --pidfile FILE\n")? } catch { _ => () }
+                return 0
+            }
+            warn(Config {}, msg)
+            return 1
+        }
+    }
+    if !(std.sys.Fs.exists(cfg.root) ?? false) {
+        warn(cfg, "sysfs root does not exist: ${cfg.root}")
+        return 1
+    }
+    let pol = resolve_policies(cfg)
+    if pol.little.is_empty() {
+        warn(cfg, "no cpufreq policy found under ${cfg.root}/devices/system/cpu/cpufreq")
+    }
+    if cfg.status {
+        show_status(cfg, pol)
+        return 0
+    }
+    if pol.little.is_empty() {
+        warn(cfg, "no writable cpufreq policy — nothing to govern")
+        return 1
+    }
+    // start from tier 0 (re-assert the baseline, same as the bash guard)
+    let tier: u64 = 0u64
+    apply_tier(cfg, pol, 0u64)
+    if cfg.once {
+        let hot = hot_scan(cfg)
+        let new_tier = if hot.found { next_tier(hot.temp, 0u64) } else { 0u64 }
+        if hot.found && hot.temp >= WARN_TEMP {
+            log(cfg, "ALARM ${hot.temp} mC on ${hot.kind} — above ${WARN_TEMP} mC")
+        }
+        if new_tier > 0u64 {
+            log(cfg, "tier ${new_tier}(${TIER_LABEL[new_tier]}) — ${hot.temp} mC on ${hot.kind}")
+        }
+        apply_tier(cfg, pol, new_tier)
+        let kind = if hot.found { hot.kind } else { "none".clone() }
+        let _ = try { std.sys.Stdio.write_out("tier=${new_tier}(${TIER_LABEL[new_tier]}) hottest=${kind}=${hot.temp} mC\n")? } catch { _ => () }
+        return 0
+    }
+    // daemon: watch for termination signals, restore tier 0 on exit
+    let signals = try { std.sys.Signals.open([.Int, .Term, .Hup])? } catch { _ => {
+        warn(cfg, "cannot open signal watcher")
+        return 1
+    } }
+    defer {
+        std.sys.Signals.close(move signals) ?? ()
+        apply_tier(cfg, pol, 0u64)
+        log(cfg, "stopping — restoring tier 0 baseline")
+    }
+    if !cfg.pidfile.is_empty() {
+        let _ = try { std.sys.write_text(cfg.pidfile, "${std.sys.Process.pid()}\n")? } catch { _ => () }
+        defer { std.sys.Fs.remove(cfg.pidfile) ?? () }
+    }
+    log(cfg, "started pid=${std.sys.Process.pid()} root=${cfg.root} interval=${cfg.interval}s tier0=little/${TIER_LITTLE[0]} big/${TIER_BIG[0]}")
+    let cur_tier: u64 = 0u64
+    loop {
+        let hot = hot_scan(cfg)
+        if !hot.found {
+            warn(cfg, "no readable cpu/cluster/gpu zone — holding tier ${cur_tier}")
+        } else {
+            if hot.temp >= WARN_TEMP {
+                log(cfg, "ALARM ${hot.temp} mC on ${hot.kind} — above ${WARN_TEMP} mC")
+            }
+            let new_tier = next_tier(hot.temp, cur_tier)
+            if new_tier != cur_tier {
+                let old = cur_tier
+                log(cfg, "tier ${cur_tier}(${TIER_LABEL[cur_tier]}) -> ${new_tier}(${TIER_LABEL[new_tier]}) at ${hot.temp} mC on ${hot.kind}")
+                cur_tier = new_tier
+                apply_tier(cfg, pol, cur_tier)
+                if new_tier > old {
+                    alert_send(cfg, "throttle", "🔥 thermal-guard throttling — ${TIER_LABEL[new_tier]} tier at ${hot.temp / 1000i64}°C (${hot.kind}). CPU capped little ${TIER_LITTLE[new_tier]}/big ${TIER_BIG[new_tier]} kHz.")
+                } else if new_tier == 0u64 {
+                    alert_send(cfg, "release", "❄️ thermal-guard released — ${hot.kind} cooled to ${hot.temp / 1000i64}°C, CPU cap lifted.")
+                }
+            }
+        }
+        // Wait up to interval seconds, waking immediately on a termination signal.
+        let wait_ns = cfg.interval * 1_000_000_000u64
+        let sig = try { std.sys.Signals.wait(signals, .Some(wait_ns))? } catch { _ => .None }
+        if sig is .Some(_) {
+            break
+        }
+    }
+    0
+}

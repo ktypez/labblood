@@ -1,0 +1,14 @@
+# /etc/systemd/system/device-status-api.service
+[Unit]
+Description=Device status API (read-only JSON for widgets) — Blood
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/device-status-api
+Restart=always
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target

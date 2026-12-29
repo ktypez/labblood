@@ -1,0 +1,529 @@
+namespace battery_watch
+
+// lab-battery-watch — first-class systemd service for the lab POCO F1 battery.
+// Blood port of /usr/local/sbin/lab-battery-watch (Python, 288 lines).
+//
+// Owns both charge control (60-80% park) and Telegram alerts.
+//   lab-battery-watch [daemon|watchdog|status]   (default: daemon)
+// Same state files under /run/lab-battery-watch so the Python version can still
+// read them (rollback), and the same alert texts/keys/cooldowns.
+//
+// Telegram is sent through `curl` (Blood's TLS stack is still pre-alpha), which
+// is also what the bash thermal-guard does.
+
+pub const BATT: str = "/sys/class/power_supply/qcom-battery"
+pub const CHG: str = "/sys/class/power_supply/pmi8998-charger"
+pub const RUN: str = "/run/lab-battery-watch"
+pub const STATE_FILE: str = "/run/lab-battery-watch/state.json"
+pub const ALERTS_FILE: str = "/run/lab-battery-watch/alerts.json"
+pub const WATCHDOG_ALERTS_FILE: str = "/run/lab-battery-watch/watchdog-alerts.json"
+pub const HEARTBEAT_FILE: str = "/run/lab-battery-watch/heartbeat"
+pub const MODE_FILE: str = "/run/lab-battery-watch/mode"
+
+pub const CHARGE_ON: str = "1500000"
+pub const CHARGE_OFF: str = "0"
+pub const LOW: i64 = 60i64
+pub const HIGH: i64 = 80i64
+pub const TEMP_WARN: i64 = 450i64
+pub const TEMP_RESUME: i64 = 440i64
+pub const TEMP_STOP: i64 = 500i64
+pub const INTERVAL_S: i64 = 5i64
+pub const COOLDOWN_S: f64 = 1800.0
+pub const WATCHDOG_COOLDOWN_S: f64 = 900.0
+pub const DAILY_COOLDOWN_S: f64 = 21600.0
+
+pub const ENV_CANDIDATES: [str; 2] = ["/etc/lab-battery-watch.env", "/etc/overwatch/env"]
+
+pub struct Sample {
+    cap: i64,
+    temp: i64,
+    current: i64,
+    online: str,
+    status: str,
+    current_max: str,
+}
+
+@derive(std.Json)
+pub struct State {
+    not_charging: i64 = 0i64,
+    report_date: str = "",
+}
+
+@derive(std.Json)
+pub struct StatusBody {
+    service: str,
+    heartbeat_age: i64,
+    mode: str,
+    soc: i64,
+    temp: str,
+    online: str,
+    current: i64,
+    current_max: str,
+    status: str,
+}
+
+pub struct Env {
+    token: str,
+    chat: str,
+    path: str,
+}
+
+fn read_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    .Some(raw.trim().clone())
+}
+
+fn read_i64(path: str) -> i64 needs { std.sys.Fs } {
+    match read_trimmed(path) {
+        .Some(s) => try { std.num.parse_i64(s)? } catch { _ => 0i64 },
+        .None => 0i64,
+    }
+}
+
+fn rd(path: str) -> str needs { std.sys.Fs } {
+    match read_trimmed(path) {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+}
+
+fn local_time() -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let off_s = try { std.sys.Clock.zone_offset(wall)? } catch { _ => 0i64 }
+    let local = std.time.Timestamp { ns: wall.ns + off_s * 1_000_000_000i64 }
+    let ts = std.time.format_rfc3339(local)
+    if ts.len() >= 19 {
+        let head = ts[0..19].clone()
+        return head.replace("T", " ").clone()
+    }
+    ts
+}
+
+fn local_date() -> str needs { std.sys.Clock } {
+    let t = local_time()
+    if t.len() >= 10 {
+        return t[0..10].clone()
+    }
+    t
+}
+
+fn local_hour() -> i64 needs { std.sys.Clock } {
+    let t = local_time()
+    if t.len() >= 13 {
+        let h = try { std.num.parse_u64(t[11..13].clone())? } catch { _ => 0u64 }
+        return h.to_i64()
+    }
+    0i64
+}
+
+fn now_epoch() -> f64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0
+}
+
+fn log(msg: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${local_time()} ${msg}\n")? } catch { _ => () }
+}
+
+fn split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            if cur.len() > 0u64 {
+                let tok = try { std.text.from_utf8_slice(cur.view_of())? } catch { _ => "" }
+                out.push(tok)
+                cur.clear()
+            }
+        } else {
+            cur.push(b)
+        }
+        i = i + 1u64
+    }
+    if cur.len() > 0u64 {
+        let tok = try { std.text.from_utf8_slice(cur.view_of())? } catch { _ => "" }
+        out.push(tok)
+    }
+    out
+}
+
+fn load_env() -> Env needs { std.sys.Fs } {
+    for path in ENV_CANDIDATES {
+        let text = try { std.sys.Fs.read_text(path)? } catch { _ => continue }
+        let token = "".clone()
+        let chat = "".clone()
+        let bw_token = "".clone()
+        let bw_chat = "".clone()
+        let ov_token = "".clone()
+        let ov_chat = "".clone()
+        let tg_token = "".clone()
+        let tg_chat = "".clone()
+        for line in text.lines() {
+            let l = line.trim()
+            if l.is_empty() || l.starts_with("#") {
+                continue
+            }
+            let eq = try { l.find("=")? } catch { _ => continue }
+            let k = l[0..eq].trim()
+            let v = strip_quotes(l[eq + 1..].trim())
+            if k == "BW_BOT_TOKEN" {
+                bw_token = v
+            } else if k == "BW_CHAT_ID" {
+                bw_chat = v
+            } else if k == "OVERWATCH_BOT_TOKEN" {
+                ov_token = v
+            } else if k == "OVERWATCH_CHAT_ID" {
+                ov_chat = v
+            } else if k == "TELEGRAM_BOT_TOKEN" {
+                tg_token = v
+            } else if k == "TELEGRAM_CHAT_ID" {
+                tg_chat = v
+            }
+        }
+        token = if !bw_token.is_empty() { bw_token } else if !ov_token.is_empty() { ov_token } else { tg_token }
+        chat = if !bw_chat.is_empty() { bw_chat } else if !ov_chat.is_empty() { ov_chat } else { tg_chat }
+        if !token.is_empty() && !chat.is_empty() {
+            return Env { token, chat, path: path.clone() }
+        }
+    }
+    Env { token: "".clone(), chat: "".clone(), path: "".clone() }
+}
+
+fn strip_quotes(s: str) -> str {
+    if s.len() >= 2u64 {
+        if (s.starts_with("\"") && s.ends_with("\"")) || (s.starts_with("'") && s.ends_with("'")) {
+            return s[1..s.len() - 1].clone()
+        }
+    }
+    s.clone()
+}
+
+fn sensors() -> Sample needs { std.sys.Fs } {
+    Sample {
+        cap: read_i64("${BATT}/capacity"),
+        temp: read_i64("${BATT}/temp"),
+        current: read_i64("${BATT}/current_now"),
+        online: rd("${CHG}/online"),
+        status: rd("${BATT}/status"),
+        current_max: rd("${CHG}/current_max"),
+    }
+}
+
+// decide mirrors the Python policy: temperature first, then the HIGH gate while
+// charging, then the LOW gate regardless of `online` (the charger once
+// misreported offline and the old daemon never resumed).
+fn decide(s: Sample, mode: str) -> (str, str) {
+    if s.temp >= TEMP_WARN {
+        return ("PARKED".clone(), "thermal_stop".clone())
+    }
+    if s.temp >= TEMP_RESUME {
+        return ("PARKED".clone(), "thermal_hysteresis".clone())
+    }
+    if mode == "CHARGING" {
+        if s.cap >= HIGH {
+            return ("PARKED".clone(), "full".clone())
+        }
+        return ("CHARGING".clone(), "holding".clone())
+    }
+    if s.cap <= LOW {
+        return ("CHARGING".clone(), "low".clone())
+    }
+    ("PARKED".clone(), "park".clone())
+}
+
+fn apply_mode(new_mode: str, reason: str, s: Sample) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let cur = rd(MODE_FILE)
+    let old = if cur.is_empty() {
+        if s.current_max != CHARGE_OFF { "CHARGING".clone() } else { "PARKED".clone() }
+    } else {
+        cur
+    }
+    if new_mode == old {
+        return old
+    }
+    let value = if new_mode == "CHARGING" { CHARGE_ON } else { CHARGE_OFF }
+    let _ = try { std.sys.write_text("${CHG}/current_max", "${value}")? } catch { _ => {
+        log("charge WRITE FAILED (${new_mode}): cannot write ${CHG}/current_max")
+        return old
+    } }
+    let _ = try { std.sys.write_text(MODE_FILE, "${new_mode}")? } catch { _ => () }
+    log("charge ${new_mode} current_max=${value} SoC=${s.cap}% reason=${reason}")
+    new_mode.clone()
+}
+
+fn load_state() -> State needs { std.sys.Fs, std.sys.Stdio } {
+    let text = try { std.sys.Fs.read_text(STATE_FILE)? } catch { _ => return State {} }
+    let s = try { std.json.decode<State>(text)? } catch { _ => {
+        let _ = try { std.sys.Stdio.write_out("state decode failed: [${text}]\n")? } catch { _ => () }
+        return State {}
+    } }
+    s
+}
+
+fn save_state(st: State) needs { std.sys.Fs } {
+    let _ = try { std.sys.write_text(STATE_FILE, std.json.encode(st))? } catch { _ => () }
+}
+
+fn load_alerts(path: str) -> Map<str, f64> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return Map.new<str, f64>() }
+    let m = try { std.json.decode<Map<str, f64>>(text)? } catch { _ => return Map.new<str, f64>() }
+    m
+}
+
+fn save_alerts(path: str, m: Map<str, f64>) needs { std.sys.Fs } {
+    let _ = try { std.sys.write_text(path, std.json.encode(m))? } catch { _ => () }
+}
+
+fn tg(token: str, method: str, params: Vec<str>) -> i64 needs { std.sys.Process } {
+    let url = "https://api.telegram.org/bot${token}/${method}"
+    let args = Vec.new<str>()
+    args.push("-s".clone())
+    args.push("-m".clone())
+    args.push("12".clone())
+    args.push("-o".clone())
+    args.push("/dev/null".clone())
+    args.push("-w".clone())
+    args.push("%{http_code}".clone())
+    if params.len() > 0u64 {
+        args.push("-X".clone())
+        args.push("POST".clone())
+        for p in params {
+            args.push("--data-urlencode".clone())
+            args.push(p.clone())
+        }
+    }
+    args.push(url)
+    let cmd = std.sys.Command {
+        program: "curl",
+        args,
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 20_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return 0i64 }
+    let code = try { std.num.parse_i64(out.stdout.trim())? } catch { _ => 0i64 }
+    code
+}
+
+fn alert(key: str, text: str, env: Env, store: str, cooldown: f64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if env.token.is_empty() {
+        log("alert ${key} skipped: no token configured")
+        return false
+    }
+    let alerts = load_alerts(store)
+    let last = alerts.lookup(key) ?? 0.0
+    let now = now_epoch()
+    if now - last < cooldown {
+        return false
+    }
+    let code = tg(env.token, "sendMessage".clone(), ["chat_id=${env.chat}".clone(), "text=${text}".clone()])
+    if code != 200i64 {
+        log("alert ${key} send failed: sendMessage HTTP != 200")
+        return false
+    }
+    alerts.insert(key.clone(), now)
+    save_alerts(store, alerts)
+    log("alert ${key}: ${excerpt(text, 90u64)}")
+    true
+}
+
+fn excerpt(s: str, max: u64) -> str {
+    if s.len() <= max {
+        return s.clone()
+    }
+    s[0..max].clone()
+}
+
+fn f1(temp_tenths: i64) -> str {
+    std.text.fmt_f64_fixed(temp_tenths.to_f64() / 10.0, 1u64)
+}
+
+fn evaluate(env: Env, do_alerts: bool) -> Sample needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let s = sensors()
+    let before = rd(MODE_FILE)
+    let start_mode = if before.is_empty() {
+        if s.current_max != CHARGE_OFF { "CHARGING".clone() } else { "PARKED".clone() }
+    } else {
+        before
+    }
+    let (new_mode, reason) = decide(s, start_mode)
+    let mode = apply_mode(new_mode, reason, s)
+
+    let st = load_state()
+    let want_charge = mode == "CHARGING"
+    if s.online == "1" && want_charge && s.current <= 0i64 {
+        st.not_charging = st.not_charging + 1i64
+    } else {
+        st.not_charging = 0i64
+    }
+    let n = st.not_charging
+
+    if do_alerts {
+        if s.online != "1" && s.cap > 18i64 && s.cap <= 50i64 {
+            let _ = alert("unplugged", "🔌 Charger offline at ${s.cap}% — discharging", env, ALERTS_FILE, COOLDOWN_S)
+        }
+        if s.cap <= 30i64 && s.current <= 0i64 {
+            let _ = alert("low_warn", "🔋 Battery ${s.cap}% and not charging (online=${s.online})", env, ALERTS_FILE, COOLDOWN_S)
+        }
+        if s.cap <= 18i64 && s.current <= 0i64 {
+            let _ = alert("low_critical", "🚨 Battery critical ${s.cap}% (online=${s.online}) — suspend risk", env, ALERTS_FILE, COOLDOWN_S)
+        }
+        if s.temp >= TEMP_STOP {
+            let _ = alert("thermal_stop", "🔥 Battery ${f1(s.temp)}C — thermal STOP", env, ALERTS_FILE, COOLDOWN_S)
+        } else if s.temp >= TEMP_WARN {
+            let _ = alert("thermal_warn", "🌡 Battery ${f1(s.temp)}C — thermal warn", env, ALERTS_FILE, COOLDOWN_S)
+        }
+        if n >= 3i64 {
+            let _ = alert("not_charging", "🔌 Plugged but not charging (mode=${mode}, current=${s.current}) for 3 checks", env, ALERTS_FILE, COOLDOWN_S)
+        }
+        let today = local_date()
+        if st.report_date != today && local_hour() >= 8i64 && local_hour() <= 9i64 {
+            let msg = "📊 Daily battery report: SoC=${s.cap}% temp=${f1(s.temp)}C online=${s.online} mode=${mode} current_max=${s.current_max}"
+            if alert("daily", msg, env, ALERTS_FILE, DAILY_COOLDOWN_S) {
+                st.report_date = today
+            }
+        }
+    }
+    save_state(st)
+    s
+}
+
+fn service_active(name: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "systemctl",
+        args: ["is-active", name.clone()],
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return "unknown".clone() }
+    let so = out.stdout.trim()
+    if !so.is_empty() { so.clone() } else { "unknown".clone() }
+}
+
+fn daemon() needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let _ = try { std.sys.Fs.make_dir_all(RUN)? } catch { _ => () }
+    let s0 = sensors()
+    if !(std.sys.Fs.exists(MODE_FILE) ?? false) {
+        let m = if s0.current_max != CHARGE_OFF { "CHARGING".clone() } else { "PARKED".clone() }
+        let _ = try { std.sys.write_text(MODE_FILE, m)? } catch { _ => () }
+    }
+    log("started: LOW=${LOW}% HIGH=${HIGH}% emergency charge=${LOW}% regardless of online")
+    let last_env = "".clone()
+    let running = true
+    while running {
+        let env = load_env()
+        if env.path != last_env {
+            log("using env ${env.path}")
+            last_env = env.path.clone()
+        }
+        let _ = evaluate(env, true)
+        let _ = try { std.sys.write_text(HEARTBEAT_FILE, "${now_epoch()}")? } catch { _ => () }
+        std.sys.Clock.sleep(std.time.seconds(INTERVAL_S))
+    }
+}
+
+fn watchdog() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let _ = try { std.sys.Fs.make_dir_all(RUN)? } catch { _ => () }
+    let env = load_env()
+    let up_txt = rd("/proc/uptime")
+    let up_parts = split_ws(up_txt)
+    let uptime = if up_parts.len() > 0u64 {
+        try { std.num.parse_f64(up_parts[0])? } catch { _ => 0.0 }
+    } else {
+        0.0
+    }
+    let hb_txt = rd(HEARTBEAT_FILE)
+    let hb = try { std.num.parse_f64(hb_txt)? } catch { _ => -1.0 }
+    let age = if hb < 0.0 { 1000000000.0 } else { now_epoch() - hb }
+    let active = service_active("lab-battery-watch.service".clone())
+    let stale = uptime > 300.0 && age > 180.0
+    let down = uptime > 120.0 && active != "active"
+    if env.token.is_empty() {
+        log("watchdog: no readable token env — cannot push alerts")
+        return 0u8
+    }
+    let me = tg(env.token, "getMe".clone(), Vec.new<str>())
+    if me != 200i64 {
+        log("watchdog: Telegram getMe failed: HTTP ${me}")
+        return 0u8
+    }
+    if !stale && !down {
+        let age_i = std.text.fmt_f64_fixed(age, 0u64)
+        log("watchdog healthy (heartbeat=${age_i}s, service=${active}, env=${env.path})")
+        return 0u8
+    }
+    if stale {
+        let age_i = std.text.fmt_f64_fixed(age, 0u64)
+        let _ = alert("heartbeat_stale", "🛡 LAB BATTERY WATCH: heartbeat is ${age_i}s old — battery service may be stuck", env, WATCHDOG_ALERTS_FILE, WATCHDOG_COOLDOWN_S)
+    }
+    if down {
+        let _ = alert("service_down", "🛡 LAB BATTERY WATCH: lab-battery-watch.service is ${active}", env, WATCHDOG_ALERTS_FILE, WATCHDOG_COOLDOWN_S)
+    }
+    0u8
+}
+
+fn status() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let s = sensors()
+    let hb_txt = rd(HEARTBEAT_FILE)
+    let hb = try { std.num.parse_f64(hb_txt)? } catch { _ => -1.0 }
+    let age = if hb < 0.0 { -1i64 } else { (now_epoch() - hb).to_i64() }
+    let active = service_active("lab-battery-watch.service".clone())
+    let mode = rd(MODE_FILE)
+    let m = if mode.is_empty() { "?".clone() } else { mode }
+    let _ = try { std.sys.Stdio.write_out("service=${active} heartbeat_age=${age}s mode=${m} SoC=${s.cap}% temp=${f1(s.temp)}C online=${s.online} current=${s.current} current_max=${s.current_max} status=${s.status}\n")? } catch { _ => () }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    let raw = if args.len() > 0u64 { args[0].clone() } else { "daemon".clone() }
+    let mode = if raw.starts_with("--") { raw[2..].clone() } else { raw }
+    if mode == "daemon" {
+        daemon()
+        return 0u8
+    }
+    if mode == "watchdog" {
+        return watchdog()
+    }
+    status()
+}
+
+test "state decode tolerates Python json spacing" {
+    let py = "{\"not_charging\": 2, \"report_date\": \"2026-12-29\"}"
+    let s = std.json.decode<State>(py) ?? State {}
+    assert s.not_charging == 2i64
+    assert s.report_date == "2026-12-29"
+}
+
+test "alerts decode tolerates Python json spacing" {
+    let py = "{\"thermal_warn\": 1798256695.479301, \"daily\": 1798506004.251146}"
+    let m = std.json.decode<Map<str, f64>>(py) ?? Map.new<str, f64>()
+    assert m.len() == 2u64
+}
+
+test "save_state roundtrip preserves report_date" {
+    let s = State { not_charging: 1i64, report_date: "2026-12-29".clone() }
+    let enc = std.json.encode(s)
+    let back = std.json.decode<State>(enc) ?? State {}
+    assert back.not_charging == 1i64
+    assert back.report_date == "2026-12-29"
+}
+
+test "state decode exact python dumps output" {
+    let py = "{\"not_charging\": 0, \"report_date\": \"2026-12-29\"}"
+    let s = std.json.decode<State>(py) ?? State {}
+    assert s.not_charging == 0i64
+    assert s.report_date == "2026-12-29"
+}
+
+test "state decode trailing newline" {
+    let py = "{\"not_charging\": 0, \"report_date\": \"2026-12-29\"}\n"
+    let s = std.json.decode<State>(py) ?? State {}
+    assert s.report_date == "2026-12-29"
+}

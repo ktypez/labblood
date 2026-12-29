@@ -1,0 +1,16 @@
+# /etc/systemd/system/dashboard-stats.service
+[Unit]
+Description=Device dashboard stats API (Blood) — /api/stats for the SvelteKit dashboard
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/dashboard-stats
+Restart=always
+RestartSec=5
+User=root
+Environment=DASHBOARD_STATS_PORT=8092
+Environment=DASHBOARD_STATS_BIND=127.0.0.1
+
+[Install]
+WantedBy=multi-user.target

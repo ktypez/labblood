@@ -1,0 +1,5 @@
+Package {
+    name: "thermal_guard"
+    version: "0.1.0"
+    entry: "thermal_guard.main"
+}

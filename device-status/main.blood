@@ -1,0 +1,327 @@
+namespace device_status
+
+// device-status API — read-only JSON for the lab POCO F1 (for Android widgets).
+// Blood port of /usr/local/sbin/device-status-api (Python). Same routes and JSON shape:
+//   GET /health  -> {"ok":true}                        (no auth)
+//   GET /status  -> device snapshot                    (token required)
+// Token: /etc/device-status.token; empty/missing file means open (same as the Python).
+// Auth: ?token=... query parameter or X-Device-Token header.
+
+pub const DEFAULT_PORT: u16 = 8090
+pub const TOKEN_FILE: str = "/etc/device-status.token"
+pub const CHARGER: str = "/sys/class/power_supply/pmi8998-charger"
+pub const BATT: str = "/sys/class/power_supply/qcom-battery"
+pub const THERMAL_DIR: str = "/sys/class/thermal"
+pub const CHARGE_MODE_FILE: str = "/run/battery-charge-control.mode"
+
+@derive(std.Json)
+pub struct HealthBody { ok: bool }
+
+@derive(std.Json)
+pub struct ErrorBody { error: str }
+
+@derive(std.Json)
+pub struct MemoryInfo {
+    total_mb: u64,
+    available_mb: u64,
+    used_mb: u64,
+    swap_total_mb: u64,
+    swap_used_mb: u64,
+}
+
+@derive(std.Json)
+pub struct BatteryInfo {
+    capacity_pct: Option<u64>,
+    temp_c: Option<f64>,
+    status: Option<str>,
+    charger_online: Option<u64>,
+    current_max: Option<u64>,
+    charge_mode: Option<str>,
+}
+
+@derive(std.Json)
+pub struct StatusBody {
+    hostname: str,
+    timestamp: str,
+    uptime_s: Option<f64>,
+    loadavg: Option<Vec<f64>>,
+    cpu_temp_max_c: Option<f64>,
+    memory: MemoryInfo,
+    battery: BatteryInfo,
+    services: Map<str, str>,
+}
+
+// read_trimmed reads a sysfs/proc file and trims it; None on any error.
+fn read_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    .Some(raw.trim().clone())
+}
+
+fn read_u64(path: str) -> Option<u64> needs { std.sys.Fs } {
+    match read_trimmed(path) {
+        .Some(s) => {
+            let n = try { std.num.parse_u64(s)? } catch { _ => return .None }
+            .Some(n)
+        }
+        .None => .None,
+    }
+}
+
+fn read_f64(path: str) -> Option<f64> needs { std.sys.Fs } {
+    match read_trimmed(path) {
+        .Some(s) => {
+            let n = try { std.num.parse_f64(s)? } catch { _ => return .None }
+            .Some(n)
+        }
+        .None => .None,
+    }
+}
+
+// max thermal_zone*/temp over /sys/class/thermal, in degrees C (millidegrees / 1000).
+fn cpu_temp_max() -> Option<f64> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(THERMAL_DIR)? } catch { _ => return .None }
+    let mx: Option<u64> = .None
+    for e in entries {
+        if !e.name.starts_with("thermal_zone") {
+            continue
+        }
+        let p = "${THERMAL_DIR}/${e.name}/temp"
+        match read_u64(p) {
+            .Some(v) => {
+                mx = match mx {
+                    .Some(cur) => if v > cur { .Some(v) } else { .Some(cur) },
+                    .None => .Some(v),
+                }
+            }
+            .None => {}
+        }
+    }
+    match mx {
+        .Some(v) => .Some(v.to_f64() / 1000.0),
+        .None => .None,
+    }
+}
+
+fn meminfo_kb(text: str, key: str) -> u64 {
+    for ln in text.lines() {
+        if !ln.starts_with(key) {
+            continue
+        }
+        let rest = ln[key.len()..]
+        if !rest.starts_with(":") {
+            continue
+        }
+        let after = rest[1..].trim()
+        let f = after.split(" ")
+        if f.len() == 0 {
+            continue
+        }
+        let n = try { std.num.parse_u64(f[0].trim())? } catch { _ => 0u64 }
+        return n
+    }
+    0u64
+}
+
+fn meminfo() -> MemoryInfo needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/meminfo")? } catch { _ => "" }
+    let total = meminfo_kb(text, "MemTotal") / 1024u64
+    let avail = meminfo_kb(text, "MemAvailable") / 1024u64
+    let swap_total = meminfo_kb(text, "SwapTotal") / 1024u64
+    let swap_free = meminfo_kb(text, "SwapFree") / 1024u64
+    let used = if total >= avail { total - avail } else { 0u64 }
+    let swap_used = if swap_total >= swap_free { swap_total - swap_free } else { 0u64 }
+    MemoryInfo {
+        total_mb: total,
+        available_mb: avail,
+        used_mb: used,
+        swap_total_mb: swap_total,
+        swap_used_mb: swap_used,
+    }
+}
+
+fn battery() -> BatteryInfo needs { std.sys.Fs } {
+    let cap = read_u64("${BATT}/capacity")
+    let temp_raw = read_u64("${BATT}/temp")
+    let temp: Option<f64> = .None
+    if temp_raw is .Some(v) {
+        temp = .Some(v.to_f64() / 10.0)
+    }
+    let status = read_trimmed("${BATT}/status")
+    let online = read_u64("${CHARGER}/online")
+    let current_max = read_u64("${CHARGER}/current_max")
+    let charge_mode = read_trimmed(CHARGE_MODE_FILE)
+    BatteryInfo {
+        capacity_pct: cap,
+        temp_c: temp,
+        status,
+        charger_online: online,
+        current_max,
+        charge_mode,
+    }
+}
+
+fn loadavg() -> Option<Vec<f64>> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/loadavg")? } catch { _ => return .None }
+    let parts = text.trim().split(" ")
+    if parts.len() < 3 {
+        return .None
+    }
+    let out = Vec.new<f64>()
+    for i in 0..3 {
+        let v = try { std.num.parse_f64(parts[i])? } catch { _ => return .None }
+        out.push(v)
+    }
+    .Some(out)
+}
+
+fn uptime_s() -> Option<f64> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/uptime")? } catch { _ => return .None }
+    let parts = text.trim().split(" ")
+    if parts.len() == 0 {
+        return .None
+    }
+    let v = try { std.num.parse_f64(parts[0])? } catch { _ => return .None }
+    .Some(v)
+}
+
+fn hostname() -> str needs { std.sys.Fs } {
+    match read_trimmed("/proc/sys/kernel/hostname") {
+        .Some(h) => h,
+        .None => "",
+    }
+}
+
+fn service_state(name: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "systemctl",
+        args: ["is-active", name.clone()],
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return "unknown".clone() }
+    let so = out.stdout.trim()
+    if !so.is_empty() {
+        return so.clone()
+    }
+    let se = out.stderr.trim()
+    if !se.is_empty() {
+        return se.clone()
+    }
+    "unknown".clone()
+}
+
+fn services() -> Map<str, str> needs { std.sys.Process } {
+    let names = ["battery-charge-control", "battery-alert", "thermal-guard", "earlyoom", "minimem", "tailscaled"]
+    let out = Map.new<str, str>()
+    for n in names {
+        out.insert(n.clone(), service_state(n))
+    }
+    out
+}
+
+fn now_utc() -> str needs { std.sys.Clock } {
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    // Python's strftime("%Y-%m-%dT%H:%M:%SZ") is second precision.
+    if ts.len() >= 19 {
+        return "${ts[0..19]}Z"
+    }
+    ts
+}
+
+pub fn build_status() -> StatusBody needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    StatusBody {
+        hostname: hostname(),
+        timestamp: now_utc(),
+        uptime_s: uptime_s(),
+        loadavg: loadavg(),
+        cpu_temp_max_c: cpu_temp_max(),
+        memory: meminfo(),
+        battery: battery(),
+        services: services(),
+    }
+}
+
+fn query_param(req: http.Request, key: str) -> Option<str> {
+    let raw = std.text.from_utf8_slice(req.query()) ?? ""
+    let pairs = http.parse_query_pairs(raw) ?? Vec.new<(str, str)>()
+    for pair in pairs {
+        if pair.0 == key {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+fn token() -> Option<str> needs { std.sys.Fs } {
+    match read_trimmed(TOKEN_FILE) {
+        .Some(t) => if t.is_empty() { .None } else { .Some(t) },
+        .None => .None,
+    }
+}
+
+fn authorized(req: http.Request) -> bool needs { std.sys.Fs } {
+    match token() {
+        .None => true,
+        .Some(expected) => {
+            let q = query_param(req, "token") ?? ""
+            if q == expected {
+                return true
+            }
+            match req.header("X-Device-Token") {
+                .Some(h) => h.trim() == expected,
+                .None => false,
+            }
+        }
+    }
+}
+
+fn with_cors(r: http.Response) -> http.Response {
+    r.clone().with_header("Access-Control-Allow-Origin", "*")
+}
+
+layer DeviceStatus: http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0)?
+        b.add(.Get, "/status", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        if path == "/health" {
+            return with_cors(http.Response.json(200, HealthBody { ok: true }))
+        }
+        if path == "/status" {
+            if !authorized(req) {
+                return http.Response.json(401, ErrorBody { error: "unauthorized".clone() })
+            }
+            return with_cors(http.Response.json(200, build_status()))
+        }
+        http.Response.status(404)
+    }
+}
+
+fn port_from_env() -> u16 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("DEVICE_STATUS_PORT") ?? ""
+    let t = raw.trim()
+    if t.is_empty() {
+        return DEFAULT_PORT
+    }
+    let n = try { std.num.parse_u64(t)? } catch { _ => return DEFAULT_PORT }
+    if n == 0u64 || n > 65535u64 {
+        return DEFAULT_PORT
+    }
+    n.to_u16()
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, DeviceStatus } {
+        let port = port_from_env()
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.UNSPECIFIED, port)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        http.serve_on(listener, http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue })?
+    }
+}

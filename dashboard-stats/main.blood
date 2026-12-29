@@ -1,0 +1,595 @@
+namespace dashboard_stats
+
+// /api/stats — Blood port of the SvelteKit dashboard's stats endpoint
+// (projects/dashboard/src/routes/api/stats/+server.ts). Same JSON shape and
+// field names so the SvelteKit page needs no change; the dashboard route will
+// proxy to this service.
+//
+//   GET /api/stats  -> DeviceStats JSON
+//   GET /health     -> {"ok":true}
+//
+// Port: DASHBOARD_STATS_PORT (default 8092, 127.0.0.1).
+
+pub const DEFAULT_PORT: u16 = 8092
+pub const DEFAULT_BIND: str = "127.0.0.1"
+
+@derive(std.Json)
+pub struct MemoryStats {
+    total: u64,
+    used: u64,
+    pct: u64,
+}
+
+@derive(std.Json)
+pub struct DiskStats {
+    total: u64,
+    used: u64,
+    pct: u64,
+}
+
+@derive(std.Json)
+pub struct NetworkStats {
+    rx: str,
+    tx: str,
+    rxRate: str,
+    txRate: str,
+}
+
+@derive(std.Json)
+pub struct ProcessEntry {
+    pid: u64,
+    name: str,
+    cpuPct: f64,
+    memBytes: u64,
+    memPct: f64,
+}
+
+@derive(std.Json)
+pub struct BatteryInfo {
+    capacity: u64,
+    status: str,
+    temperature: f64,
+    voltage: u64,
+    current: i64,
+    present: bool,
+    technology: str,
+}
+
+@derive(std.Json)
+pub struct TempSensor {
+    name: str,
+    temp: f64,
+}
+
+@derive(std.Json)
+pub struct DeviceStats {
+    cpu: u64,
+    memory: MemoryStats,
+    disk: DiskStats,
+    uptime: f64,
+    loadAvg: Vec<f64>,
+    network: NetworkStats,
+    host: str,
+    os: str,
+    cores: u64,
+    processes: Vec<ProcessEntry>,
+    battery: BatteryInfo,
+    temps: Vec<TempSensor>,
+}
+
+// Network rates need the previous sample. One shared process-wide state.
+@derive(std.Copy)
+pub struct NetPrev {
+    have: bool = false,
+    rx: u64 = 0u64,
+    tx: u64 = 0u64,
+    at_ms: u64 = 0u64,
+}
+
+pub service NetState {
+    fn sample(rx: u64, tx: u64, now_ms: u64) -> NetRates;
+}
+
+pub layer NetState.Live: NetState {
+    let st: std.sync.Shared<std.sync.Mutex<NetPrev>> = std.sync.Shared.new_mutex<NetPrev>(NetPrev {})
+    fn sample(rx: u64, tx: u64, now_ms: u64) -> NetRates {
+        std.sync.Shared.with_mutex<NetPrev, NetRates>(st, |mut p: NetPrev| {
+            let out = NetRates { rxRate: "0 B/s".clone(), txRate: "0 B/s".clone() }
+            if p.have && now_ms > p.at_ms && rx >= p.rx && tx >= p.tx {
+                let dt = (now_ms - p.at_ms).to_f64() / 1000.0
+                if dt > 0.0 {
+                    let rxd = (rx - p.rx).to_f64() / dt
+                    let txd = (tx - p.tx).to_f64() / dt
+                    out.rxRate = format_rate(rxd)
+                    out.txRate = format_rate(txd)
+                }
+            }
+            p.have = true
+            p.rx = rx
+            p.tx = tx
+            p.at_ms = now_ms
+            out
+        })
+    }
+}
+
+pub struct NetRates {
+    rxRate: str,
+    txRate: str,
+}
+
+fn format_bytes(bytes: u64) -> str {
+    if bytes == 0u64 {
+        return "0 B".clone()
+    }
+    let k: f64 = 1024.0
+    let sizes = ["B", "KB", "MB", "GB", "TB"]
+    let v = bytes.to_f64()
+    let i: u64 = 0u64
+    let cur = v
+    while i + 1u64 < 5u64 && cur >= k {
+        cur = cur / k
+        i = i + 1u64
+    }
+    let rounded = std.f64.round(cur * 10.0) / 10.0
+    "${rounded} ${sizes[i]}"
+}
+
+fn format_rate(bytes_per_sec: f64) -> str {
+    if bytes_per_sec <= 0.0 {
+        return "0 B/s".clone()
+    }
+    if bytes_per_sec < 1024.0 {
+        let n = std.f64.round(bytes_per_sec).to_u64()
+        return "${n} B/s"
+    }
+    if bytes_per_sec < 1024.0 * 1024.0 {
+        let v = bytes_per_sec / 1024.0
+        let r = std.f64.round(v * 10.0) / 10.0
+        return "${r} KB/s"
+    }
+    let v = bytes_per_sec / (1024.0 * 1024.0)
+    let r = std.f64.round(v * 10.0) / 10.0
+    "${r} MB/s"
+}
+
+fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    .Some(raw)
+}
+
+fn read_u64(path: str) -> Option<u64> needs { std.sys.Fs } {
+    match read_text(path) {
+        .Some(raw) => {
+            let t = raw.trim()
+            let n = try { std.num.parse_u64(t)? } catch { _ => return .None }
+            .Some(n)
+        }
+        .None => .None,
+    }
+}
+
+fn read_i64(path: str) -> Option<i64> needs { std.sys.Fs } {
+    match read_text(path) {
+        .Some(raw) => {
+            let t = raw.trim()
+            let n = try { std.num.parse_i64(t)? } catch { _ => return .None }
+            .Some(n)
+        }
+        .None => .None,
+    }
+}
+
+fn meminfo() -> MemoryStats needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/meminfo")? } catch { _ => "" }
+    let total_kb: u64 = 0u64
+    let avail_kb: u64 = 0u64
+    let free_kb: u64 = 0u64
+    for line in text.lines() {
+        if line.starts_with("MemTotal:") {
+            total_kb = parse_first_u64(line)
+        } else if line.starts_with("MemAvailable:") {
+            avail_kb = parse_first_u64(line)
+        } else if line.starts_with("MemFree:") {
+            free_kb = parse_first_u64(line)
+        }
+    }
+    if avail_kb == 0u64 {
+        avail_kb = free_kb * 2u64
+    }
+    let used_kb = if total_kb >= avail_kb { total_kb - avail_kb } else { 0u64 }
+    let pct = if total_kb > 0u64 { (used_kb.to_f64() / total_kb.to_f64() * 100.0 + 0.5).to_u64() } else { 0u64 }
+    MemoryStats { total: total_kb * 1024u64, used: used_kb * 1024u64, pct }
+}
+
+fn parse_first_u64(line: str) -> u64 {
+    let after = line
+    let colon: u64 = try { after.find(":")? } catch { _ => return 0u64 }
+    let rest = after[colon + 1..].trim()
+    for tok in split_ws(rest) {
+        if tok.is_empty() {
+            continue
+        }
+        return try { std.num.parse_u64(tok)? } catch { _ => 0u64 }
+    }
+    0u64
+}
+
+// split_ws splits on runs of spaces/tabs, dropping empty tokens (Node used /\s+/).
+fn split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            if cur.len() > 0u64 {
+                let tok = try { std.text.from_utf8_slice(cur.view_of())? } catch { _ => "" }
+                out.push(tok)
+                cur.clear()
+            }
+        } else {
+            cur.push(b)
+        }
+        i = i + 1u64
+    }
+    if cur.len() > 0u64 {
+        let tok = try { std.text.from_utf8_slice(cur.view_of())? } catch { _ => "" }
+        out.push(tok)
+    }
+    out
+}
+
+fn get_network() -> (u64, u64) needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/net/dev")? } catch { _ => return (0u64, 0u64) }
+    let lines = text.lines()
+    let rx: u64 = 0u64
+    let tx: u64 = 0u64
+    let i: u64 = 0u64
+    for line in lines {
+        if i < 2u64 {
+            i = i + 1u64
+            continue
+        }
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        let colon = try { t.find(":")? } catch { _ => continue }
+        let name = t[0..colon].trim()
+        if name == "lo" || name.is_empty() {
+            continue
+        }
+        let rest = t[colon + 1..].trim()
+        let parts = split_ws(rest)
+        if parts.len() < 10 {
+            continue
+        }
+        let r = try { std.num.parse_u64(parts[0])? } catch { _ => 0u64 }
+        let x = try { std.num.parse_u64(parts[8])? } catch { _ => 0u64 }
+        rx = rx + r
+        tx = tx + x
+    }
+    (rx, tx)
+}
+
+fn get_disk() -> DiskStats needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "df",
+        args: ["-B1", "/"],
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return DiskStats { total: 0u64, used: 0u64, pct: 0u64 } }
+    let lines = out.stdout.lines()
+    if lines.len() == 0 {
+        return DiskStats { total: 0u64, used: 0u64, pct: 0u64 }
+    }
+    let last = lines[lines.len() - 1].trim()
+    let parts = split_ws(last)
+    if parts.len() < 5 {
+        return DiskStats { total: 0u64, used: 0u64, pct: 0u64 }
+    }
+    let total = try { std.num.parse_u64(parts[1])? } catch { _ => 0u64 }
+    let used = try { std.num.parse_u64(parts[2])? } catch { _ => 0u64 }
+    let pct_s = parts[4]
+    let pct = if pct_s.ends_with("%") {
+        try { std.num.parse_u64(pct_s[0..pct_s.len() - 1])? } catch { _ => 0u64 }
+    } else {
+        try { std.num.parse_u64(pct_s)? } catch { _ => 0u64 }
+    }
+    DiskStats { total, used, pct }
+}
+
+fn get_top_processes(n: u64) -> Vec<ProcessEntry> needs { std.sys.Fs, std.sys.Process } {
+    let out = Vec.new<ProcessEntry>()
+    let mem_text = try { std.sys.Fs.read_text("/proc/meminfo")? } catch { _ => "" }
+    let total_kb: u64 = 0u64
+    for line in mem_text.lines() {
+        if line.starts_with("MemTotal:") {
+            total_kb = parse_first_u64(line)
+            break
+        }
+    }
+    let cmd = std.sys.Command {
+        program: "ps",
+        args: ["aux", "--sort=-%mem"],
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5_000_000_000u64,
+    }
+    let ps = try { std.sys.Process.run_status(cmd)? } catch { _ => return out }
+    let lines = ps.stdout.lines()
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    for line in lines {
+        if i == 0u64 {
+            i = 1u64
+            continue
+        }
+        if count >= n {
+            break
+        }
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        let cols = split_ws(t)
+        if cols.len() < 11u64 {
+            continue
+        }
+        let pid = try { std.num.parse_u64(cols[1])? } catch { _ => continue }
+        let cpu_pct = try { std.num.parse_f64(cols[2])? } catch { _ => 0.0 }
+        let mem_kb = try { std.num.parse_u64(cols[5])? } catch { _ => 0u64 }
+        // Command name: the first token before a slash or space, like the Node endpoint.
+        let first = cols[10].clone()
+        let j: u64 = 0u64
+        while j < first.len() && first.byte(j) != 47u8 && first.byte(j) != 32u8 {
+            j = j + 1u64
+        }
+        let name = first[0..j].clone()
+        if name.is_empty() {
+            name = "?".clone()
+        }
+        let mem_pct = if total_kb > 0u64 {
+            std.f64.round(mem_kb.to_f64() / total_kb.to_f64() * 1000.0) / 10.0
+        } else {
+            0.0
+        }
+        out.push(ProcessEntry {
+            pid,
+            name: name.clone(),
+            cpuPct: cpu_pct,
+            memBytes: mem_kb * 1024u64,
+            memPct: mem_pct,
+        })
+        count = count + 1u64
+    }
+    out
+}
+
+fn get_battery() -> BatteryInfo needs { std.sys.Fs } {
+    let base = "/sys/class/power_supply/qcom-battery"
+    let capacity = read_u64("${base}/capacity") ?? 0u64
+    let status = match read_text("${base}/status") {
+        .Some(s) => s.trim().clone(),
+        .None => "Unknown".clone(),
+    }
+    let temp_raw = read_u64("${base}/temp") ?? 0u64
+    let temperature = temp_raw.to_f64() / 10.0
+    let voltage = read_u64("${base}/voltage_now") ?? 0u64
+    let current = read_i64("${base}/current_now") ?? 0i64
+    let present = (read_u64("${base}/present") ?? 0u64) == 1u64
+    let technology = match read_text("${base}/technology") {
+        .Some(t) => {
+            let tt = t.trim()
+            if tt.is_empty() { "Li-ion".clone() } else { tt.clone() }
+        }
+        .None => "Unknown".clone(),
+    }
+    BatteryInfo { capacity, status, temperature, voltage, current, present, technology }
+}
+
+fn get_temps() -> Vec<TempSensor> needs { std.sys.Fs } {
+    let sensors = Vec.new<TempSensor>()
+    // thermal zones 0..22 (23 zones on this SoC)
+    for i in 0..23u64 {
+        let base = "/sys/class/thermal/thermal_zone${i}"
+        let typ = match read_text("${base}/type") {
+            .Some(t) => t.trim().clone(),
+            .None => continue,
+        }
+        let raw = read_u64("${base}/temp") ?? 0u64
+        sensors.push(TempSensor { name: "${typ}_${i}", temp: raw.to_f64() / 1000.0 })
+    }
+    // GPU hwmon temps
+    let gpu11 = read_hwmon_name("hwmon11")
+    if gpu11 is .Some(n) {
+        if read_u64("/sys/class/hwmon/hwmon11/temp1_input") is .Some(v) {
+            sensors.push(TempSensor { name: n, temp: v.to_f64() / 1000.0 })
+        }
+    }
+    let gpu12 = read_hwmon_name("hwmon12")
+    if gpu12 is .Some(n) {
+        if read_u64("/sys/class/hwmon/hwmon12/temp1_input") is .Some(v) {
+            sensors.push(TempSensor { name: n, temp: v.to_f64() / 1000.0 })
+        }
+    }
+    // CPU core hwmon temps: name like cpu0_thermal -> cpu0
+    for i in 0..32u64 {
+        let h = "hwmon${i}"
+        match read_hwmon_name(h) {
+            .Some(n) => {
+                if n.starts_with("cpu") && n.ends_with("_thermal") {
+                    if read_u64("/sys/class/hwmon/${h}/temp1_input") is .Some(v) {
+                        let short = n[0..n.len() - "_thermal".len()].clone()
+                        sensors.push(TempSensor { name: short, temp: v.to_f64() / 1000.0 })
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    sensors.sort_by(|a: TempSensor, b: TempSensor| -> std.Ordering {
+        if b.temp < a.temp { return .Less }
+        if b.temp > a.temp { return .Greater }
+        .Equal
+    })
+    sensors
+}
+
+fn read_hwmon_name(h: str) -> Option<str> needs { std.sys.Fs } {
+    match read_text("/sys/class/hwmon/${h}/name") {
+        .Some(t) => {
+            let tt = t.trim()
+            if tt.is_empty() { .None } else { .Some(tt.clone()) }
+        }
+        .None => .None,
+    }
+}
+
+fn cpu_percent(load0: f64, cores: u64) -> u64 {
+    if cores == 0u64 {
+        return 0u64
+    }
+    let p = std.f64.round(load0 / cores.to_f64() * 100.0)
+    if p < 0.0 { 0u64 } else if p > 100.0 { 100u64 } else { p.to_u64() }
+}
+
+fn load_avg() -> (f64, f64, f64, f64) needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/loadavg")? } catch { _ => return (0.0, 0.0, 0.0, 0.0) }
+    let parts = split_ws(text.trim())
+    if parts.len() < 3 {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    let a = try { std.num.parse_f64(parts[0])? } catch { _ => 0.0 }
+    let b = try { std.num.parse_f64(parts[1])? } catch { _ => 0.0 }
+    let c = try { std.num.parse_f64(parts[2])? } catch { _ => 0.0 }
+    (a, b, c, 0.0)
+}
+
+fn uptime() -> f64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/uptime")? } catch { _ => return 0.0 }
+    let parts = split_ws(text.trim())
+    if parts.len() == 0 {
+        return 0.0
+    }
+    try { std.num.parse_f64(parts[0])? } catch { _ => 0.0 }
+}
+
+fn cores() -> u64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/cpuinfo")? } catch { _ => return 0u64 }
+    let n: u64 = 0u64
+    for line in text.lines() {
+        if line.starts_with("processor") {
+            n = n + 1u64
+        }
+    }
+    // Node's endpoint reported count + 1 (9 for this 8-core SoC); report the real count.
+    if n == 0u64 {
+        return 1u64
+    }
+    n
+}
+
+fn host() -> str needs { std.sys.Fs } {
+    match read_text("/etc/hostname") {
+        .Some(h) => h.trim().clone(),
+        .None => "".clone(),
+    }
+}
+
+pub fn build_stats() -> DeviceStats needs { std.sys.Fs, std.sys.Clock, std.sys.Process, NetState } {
+    let c = cores()
+    let (l0, l1, l2, _) = load_avg()
+    let up = uptime()
+    let (rx, tx) = get_network()
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let rates = NetState.sample(rx, tx, now_ms)
+    let la = Vec.new<f64>()
+    la.push(l0)
+    la.push(l1)
+    la.push(l2)
+    DeviceStats {
+        cpu: cpu_percent(l0, c),
+        memory: meminfo(),
+        disk: get_disk(),
+        uptime: up,
+        loadAvg: la,
+        network: NetworkStats {
+            rx: format_bytes(rx),
+            tx: format_bytes(tx),
+            rxRate: rates.rxRate,
+            txRate: rates.txRate,
+        },
+        host: host(),
+        os: "Linux".clone(),
+        cores: c,
+        processes: get_top_processes(10u64),
+        battery: get_battery(),
+        temps: get_temps(),
+    }
+}
+
+@derive(std.Json)
+pub struct HealthBody { ok: bool }
+
+fn with_cors(r: http.Response) -> http.Response {
+    r.clone().with_header("Access-Control-Allow-Origin", "*")
+}
+
+layer DashboardStatsApp: http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, NetState } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/stats", 0)?
+        b.add(.Get, "/health", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        if path == "/health" {
+            return http.Response.json(200, HealthBody { ok: true })
+        }
+        if path == "/api/stats" {
+            return with_cors(http.Response.json(200, build_stats()))
+        }
+        http.Response.status(404)
+    }
+}
+
+fn port_from_env() -> u16 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("DASHBOARD_STATS_PORT") ?? ""
+    let t = raw.trim()
+    if t.is_empty() {
+        return DEFAULT_PORT
+    }
+    let n = try { std.num.parse_u64(t)? } catch { _ => return DEFAULT_PORT }
+    if n == 0u64 || n > 65535u64 {
+        return DEFAULT_PORT
+    }
+    n.to_u16()
+}
+
+fn bind_from_env() -> std.sys.SocketAddr needs { std.sys.Env } {
+    let host = std.sys.Env.var("DASHBOARD_STATS_BIND") ?? DEFAULT_BIND
+    let ip = if host == "0.0.0.0" {
+        std.sys.Ipv4Addr.UNSPECIFIED
+    } else if host == "localhost" || host.is_empty() {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        try { std.sys.Ipv4Addr.parse(host)? } catch { _ => std.sys.Ipv4Addr.LOCALHOST }
+    }
+    std.sys.SocketAddr.v4(ip, port_from_env())
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, NetState.Live, DashboardStatsApp } {
+        let listener = std.sys.Net.listen(bind_from_env(), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        http.serve_on(listener, http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue })?
+    }
+}
