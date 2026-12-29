@@ -1,5 +1,0 @@
-Package {
-    name: "mem_git_sync"
-    version: "0.1.0"
-    entry: "mem_git_sync.main"
-}

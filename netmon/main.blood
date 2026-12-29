@@ -1,0 +1,116 @@
+namespace netmon
+
+// netmon — record lab network blips (gateway vs internet) to
+// ~/.local/state/netmon.log. Blood port of ~/bin/netmon.sh.
+
+fn ping_ok(host: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "ping",
+        args: ["-c1", "-W1", "-q", host.clone()],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 3_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return false }
+    out.status is std.sys.Exit.Code { code: 0 }
+}
+
+fn run_capture(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 5_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return "".clone() }
+    out.stdout.clone()
+}
+
+fn local_time() -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let off_s = try { std.sys.Clock.zone_offset(wall)? } catch { _ => 0i64 }
+    let local = std.time.Timestamp { ns: wall.ns + off_s * 1_000_000_000i64 }
+    let ts = std.time.format_rfc3339(local)
+    if ts.len() >= 19 {
+        let head = ts[0..19].clone()
+        return head.replace("T", " ").clone()
+    }
+    ts
+}
+
+fn now_epoch() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000_000i64)
+}
+
+fn split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            if cur.len() > 0u64 {
+                let tok = try { std.text.from_utf8_slice(cur.view_of())? } catch { _ => "" }
+                out.push(tok)
+                cur.clear()
+            }
+        } else {
+            cur.push(b)
+        }
+        i = i + 1u64
+    }
+    if cur.len() > 0u64 {
+        let tok = try { std.text.from_utf8_slice(cur.view_of())? } catch { _ => "" }
+        out.push(tok)
+    }
+    out
+}
+
+fn append_log(path: str, line: str) needs { std.sys.Fs } {
+    let cur = try { std.sys.Fs.read_text(path)? } catch { _ => "".clone() }
+    let _ = try { std.sys.write_text(path, "${cur}${line}")? } catch { _ => () }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let home = std.sys.Env.var("HOME") ?? "/home/admin".clone()
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? "${home}/.local/state"
+    let _ = try { std.sys.Fs.make_dir_all(state)? } catch { _ => () }
+    let log = "${state}/netmon.log"
+    let last_hb_file = "${state}/netmon.last-hb"
+
+    let gw_ok = ping_ok("192.168.1.1".clone())
+    let inet_ok = ping_ok("1.1.1.1".clone())
+    let fail = !(gw_ok && inet_ok)
+
+    let now = now_epoch()
+    let last_hb_raw = try { std.sys.Fs.read_text(last_hb_file)? } catch { _ => "".clone() }
+    let last_hb: i64 = try { std.num.parse_i64(last_hb_raw.trim())? } catch { _ => 0i64 }
+    if fail || now - last_hb >= 300i64 {
+        let tunnels_out = run_capture("ss".clone(), ["-tnH".clone(), "sport = :3080".clone()])
+        let tunnel_count: u64 = 0u64
+        for ln in tunnels_out.lines() {
+            if !ln.trim().is_empty() {
+                tunnel_count = tunnel_count + 1u64
+            }
+        }
+        let load_raw = try { std.sys.Fs.read_text("/proc/loadavg")? } catch { _ => "".clone() }
+        let load_parts = split_ws(load_raw)
+        let load = if load_parts.len() >= 3u64 {
+            "${load_parts[0]} ${load_parts[1]} ${load_parts[2]}".clone()
+        } else {
+            "?".clone()
+        }
+        let gw_s = if gw_ok { "OK".clone() } else { "FAIL".clone() }
+        let inet_s = if inet_ok { "OK".clone() } else { "FAIL".clone() }
+        let line = "${local_time()} gw=${gw_s} inet=${inet_s} tunnels_to_3080=${tunnel_count} load=${load}\n"
+        append_log(log, line)
+        if !fail {
+            let _ = try { std.sys.write_text(last_hb_file, "${now}")? } catch { _ => () }
+        }
+    }
+}

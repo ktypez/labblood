@@ -1,0 +1,5 @@
+Package {
+    name: "netmon"
+    version: "0.1.0"
+    entry: "netmon.main"
+}

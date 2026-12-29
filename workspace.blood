@@ -1,5 +1,5 @@
 Workspace {
-    members: ["device-status", "dashboard-stats", "thermal-guard", "battery-watch", "vitals", "mem-health", "vaultctl-health", "mem-git-sync"]
+    members: ["device-status", "dashboard-stats", "thermal-guard", "battery-watch", "vitals", "mem-health", "vaultctl-health", "slpi-off", "lab-thermal-setup", "boot-report", "netmon"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

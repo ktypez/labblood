@@ -1,0 +1,174 @@
+namespace lab_thermal_setup
+
+// lab-thermal-setup — conservative SDM845 thermal policy for fanless, headless
+// operation. Blood port of /usr/local/sbin/lab-thermal-setup (sh, 73 lines).
+//
+// Programs passive/hot trip points once at boot and caps sustained CPU boost.
+// Never touches critical trips. Idempotent: only lowers a trip that is above
+// the target.
+
+fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    .Some(raw.trim().clone())
+}
+
+fn read_i64(path: str) -> Option<i64> needs { std.sys.Fs } {
+    match read_text(path) {
+        .Some(s) => {
+            let n = try { std.num.parse_i64(s)? } catch { _ => return .None }
+            .Some(n)
+        }
+        .None => .None,
+    }
+}
+
+fn local_time() -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let off_s = try { std.sys.Clock.zone_offset(wall)? } catch { _ => 0i64 }
+    let local = std.time.Timestamp { ns: wall.ns + off_s * 1_000_000_000i64 }
+    let ts = std.time.format_rfc3339(local)
+    if ts.len() >= 19 {
+        let head = ts[0..19].clone()
+        return head.replace("T", " ").clone()
+    }
+    ts
+}
+
+fn logmsg(msg: str) needs { std.sys.Fs, std.sys.Clock } {
+    let line = "${local_time()} ${msg}\n"
+    let cur = try { std.sys.Fs.read_text("/var/log/lab-thermal.log")? } catch { _ => "".clone() }
+    let _ = try { std.sys.write_text("/var/log/lab-thermal.log", "${cur}${line}")? } catch { _ => () }
+}
+
+fn basename(p: str) -> str {
+    let parts = p.split("/")
+    if parts.len() == 0u64 {
+        return p.clone()
+    }
+    parts[parts.len() - 1].clone()
+}
+
+fn type_allowed(typ: str, allowed: str) -> bool {
+    if allowed.is_empty() {
+        return typ == "passive" || typ == "hot"
+    }
+    for a in allowed.split(" ") {
+        if a == typ {
+            return true
+        }
+    }
+    false
+}
+
+fn apply_trip(zone: str, trip: str, target: i64, allowed: str) needs { std.sys.Fs, std.sys.Clock } {
+    let f = "${zone}/trip_point_${trip}_temp"
+    let typ_opt = read_text("${zone}/trip_point_${trip}_type")
+    if typ_opt is .None {
+        return
+    }
+    let typ = match typ_opt {
+        .Some(t) => t,
+        .None => return,
+    }
+    if !type_allowed(typ, allowed) {
+        return
+    }
+    let cur_opt = read_i64(f)
+    if cur_opt is .None {
+        return
+    }
+    let cur = match cur_opt {
+        .Some(c) => c,
+        .None => return,
+    }
+    if cur > target {
+        let ok = try { std.sys.write_text(f, "${target}")?; true } catch { _ => false }
+        if ok {
+            let ztype = read_text("${zone}/type") ?? "?".clone()
+            logmsg("${basename(zone)} ${ztype} trip${trip}(${typ}) ${cur} -> ${target}")
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Clock } {
+    logmsg("thermal-setup start (safe CPU profile)")
+    // General passive/hot trips: begin throttling at 78C, escalate at 88C.
+    let zones = try { std.sys.Fs.list("/sys/class/thermal")? } catch { _ => Vec.new<std.sys.DirEntry>() }
+    for e in zones {
+        if !e.name.starts_with("thermal_zone") {
+            continue
+        }
+        let z = "/sys/class/thermal/${e.name}"
+        apply_trip(z.clone(), "0".clone(), 78000i64, "".clone())
+        apply_trip(z.clone(), "1".clone(), 88000i64, "".clone())
+    }
+    // CPU and cluster zones throttle earlier: 72C and 82C.
+    for e in zones {
+        if !e.name.starts_with("thermal_zone") {
+            continue
+        }
+        let z = "/sys/class/thermal/${e.name}"
+        let typ_opt = read_text("${z}/type")
+        if typ_opt is .None {
+            continue
+        }
+        let typ = match typ_opt {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let is_cpu = typ.starts_with("cpu") && typ.ends_with("-thermal")
+        if is_cpu || typ == "cluster0-thermal" || typ == "cluster1-thermal" {
+            apply_trip(z.clone(), "0".clone(), 72000i64, "".clone())
+            apply_trip(z.clone(), "1".clone(), 82000i64, "".clone())
+        }
+    }
+    // Keep the WiFi and memory hot trips conservative.
+    for e in zones {
+        if !e.name.starts_with("thermal_zone") {
+            continue
+        }
+        let z = "/sys/class/thermal/${e.name}"
+        apply_trip(z, "0".clone(), 80000i64, "hot".clone())
+    }
+    // Wait for CPUFreq policies during early boot before applying hard caps.
+    let i: u64 = 0u64
+    while !(std.sys.Fs.exists("/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq") ?? false) && i < 60u64 {
+        std.sys.Clock.sleep(std.time.seconds(1i64))
+        i = i + 1u64
+    }
+    let caps = [("policy0", "1420800"), ("policy4", "1612800")]
+    for pair in caps {
+        let f = "/sys/devices/system/cpu/cpufreq/${pair.0}/scaling_max_freq"
+        if std.sys.Fs.exists(f) ?? false {
+            let old = read_text(f) ?? "?".clone()
+            let ok = try { std.sys.write_text(f, "${pair.1}")?; true } catch { _ => false }
+            if ok {
+                logmsg("${pair.0} max frequency ${old} -> ${pair.1} kHz")
+            }
+        } else {
+            logmsg("${pair.0} max frequency unavailable")
+        }
+    }
+    // step_wise reacts to thermal trips where the kernel exposes a policy.
+    for e in zones {
+        if !e.name.starts_with("thermal_zone") {
+            continue
+        }
+        let z = "/sys/class/thermal/${e.name}"
+        if std.sys.Fs.exists("${z}/policy") ?? false {
+            let _ = try { std.sys.write_text("${z}/policy", "step_wise".clone())? } catch { _ => () }
+        }
+    }
+    // Avoid bursty GPU boost.
+    let devfreq = try { std.sys.Fs.list("/sys/class/devfreq")? } catch { _ => Vec.new<std.sys.DirEntry>() }
+    for e in devfreq {
+        if !e.name.contains("gpu") {
+            continue
+        }
+        let d = "/sys/class/devfreq/${e.name}"
+        if std.sys.Fs.exists("${d}/governor") ?? false {
+            let _ = try { std.sys.write_text("${d}/governor", "simple_ondemand".clone())? } catch { _ => () }
+        }
+    }
+    logmsg("thermal-setup done")
+}

@@ -1,0 +1,90 @@
+namespace boot_report
+
+// boot-report — post-boot health report, runs once after each boot.
+// Blood port of ~/scripts/boot-report.sh (40 lines). Writes
+// /home/admin/boot-report.txt so the state of the new kernel is visible even if
+// the agent session does not come back.
+
+fn run_capture(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 10_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return "".clone() }
+    out.stdout.clone()
+}
+
+fn head_lines(text: str, n: u64) -> str {
+    let out = "".clone()
+    let i: u64 = 0u64
+    for line in text.lines() {
+        if i >= n {
+            break
+        }
+        out.push("${line}\n")
+        i = i + 1u64
+    }
+    out
+}
+
+fn tail_lines(text: str, n: u64) -> str {
+    let lines = text.lines()
+    if lines.len() == 0u64 {
+        return "".clone()
+    }
+    let start = if lines.len() > n { lines.len() - n } else { 0u64 }
+    let out = "".clone()
+    for i in start..lines.len() {
+        out.push("${lines[i]}\n")
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let out = "".clone()
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    out.push("=== boot report ${now} ===\n")
+    let kernel = match (try { std.sys.Fs.read_text("/proc/sys/kernel/osrelease")? } catch { _ => "" }) {
+        s => s.trim().clone(),
+    }
+    out.push("kernel      : ${kernel}\n")
+    out.push("uptime      : ${run_capture("uptime".clone(), ["-p".clone()]).trim()}\n")
+    out.push("system state: ${run_capture("systemctl".clone(), ["is-system-running".clone()]).trim()}\n\n")
+
+    out.push("--- failed units ---\n")
+    out.push("${head_lines(run_capture("systemctl".clone(), ["--failed".clone(), "--no-legend".clone(), "--no-pager".clone()]), 20u64)}\n")
+
+    out.push("--- key services ---\n")
+    let svcs = ["ssh", "tailscaled", "9router", "memory"]
+    for s in svcs {
+        let state = run_capture("systemctl".clone(), ["is-active".clone(), s.clone()]).trim()
+        out.push("${s} ${state}\n")
+    }
+    out.push("\n--- network ---\n")
+    let ping = std.sys.Command {
+        program: "ping",
+        args: ["-c1", "-W3", "1.1.1.1"],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 5_000_000_000u64,
+    }
+    let ping_ok = try { std.sys.Process.run_status(ping)? is std.sys.Exit.Code { code: 0 } } catch { _ => false }
+    out.push(if ping_ok { "internet: ok\n".clone() } else { "internet: FAIL\n".clone() })
+    out.push(head_lines(run_capture("tailscale".clone(), ["status".clone()]), 3u64))
+    out.push("\n--- dmesg err/crit ---\n")
+    out.push(tail_lines(run_capture("dmesg".clone(), ["--level=err,crit,alert".clone()]), 15u64))
+    out.push("\n--- disk ---\n")
+    out.push(tail_lines(run_capture("df".clone(), ["-h".clone(), "/".clone()]), 1u64))
+    out.push("\n--- previous boot (if any) ---\n")
+    out.push(tail_lines(run_capture("journalctl".clone(), ["-b".clone(), "-1".clone(), "-p".clone(), "err".clone(), "--no-pager".clone()]), 10u64))
+
+    let _ = try { std.sys.write_text("/home/admin/boot-report.txt", out.clone())? } catch { _ => () }
+    std.sys.Stdio.write_out(out)?
+}

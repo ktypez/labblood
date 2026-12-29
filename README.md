@@ -20,7 +20,6 @@ SvelteKit route proxies to it with the old Node code as fallback.
 | `vitals` | `/usr/local/bin/vitals` | (shim at `~/scripts/vitals.sh`) | — | bash `vitals.sh` |
 | `mem-health` | `/usr/local/bin/mem-health` | `mem-health.service` + timer | — | sh `mem-health` |
 | `vaultctl-health` | `/usr/local/bin/vaultctl-health` | `vaultctl-health.service` + timer | — | sh `vaultctl-health` |
-| `mem-git-sync` | `/usr/local/bin/mem-git-sync` | `mem-git-sync.service` + timer | — | bash `mem-git-sync` |
 
 ## Build
 

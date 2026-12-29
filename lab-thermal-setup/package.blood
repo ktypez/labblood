@@ -1,0 +1,5 @@
+Package {
+    name: "lab_thermal_setup"
+    version: "0.1.0"
+    entry: "lab_thermal_setup.main"
+}
