@@ -75,7 +75,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio 
         stderr: .Null,
         timeout_ns: 5_000_000_000u64,
     }
-    let ping_ok = try { std.sys.Process.run_status(ping)? is std.sys.Exit.Code { code: 0 } } catch { _ => false }
+    let ping_ok = try { let r = std.sys.Process.run_status(ping)?; r.status is std.sys.Exit.Code { code: 0 } } catch { _ => false }
     out.push(if ping_ok { "internet: ok\n".clone() } else { "internet: FAIL\n".clone() })
     out.push(head_lines(run_capture("tailscale".clone(), ["status".clone()]), 3u64))
     out.push("\n--- dmesg err/crit ---\n")

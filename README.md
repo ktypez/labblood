@@ -20,6 +20,10 @@ SvelteKit route proxies to it with the old Node code as fallback.
 | `vitals` | `/usr/local/bin/vitals` | (shim at `~/scripts/vitals.sh`) | — | bash `vitals.sh` |
 | `mem-health` | `/usr/local/bin/mem-health` | `mem-health.service` + timer | — | sh `mem-health` |
 | `vaultctl-health` | `/usr/local/bin/vaultctl-health` | `vaultctl-health.service` + timer | — | sh `vaultctl-health` |
+| `netmon` | `/usr/local/bin/netmon` | `netmon.timer` | — | sh `netmon.sh` |
+| `slpi-off` | `/usr/local/bin/slpi-off` | `slpi-off.service` | — | bash `slpi-off.sh` |
+| `lab-thermal-setup` | `/usr/local/sbin/lab-thermal-setup` | `lab-thermal.service` | — | sh `lab-thermal-setup` |
+| `boot-report` | `/usr/local/bin/boot-report` | `boot-report.service` | — | bash `boot-report.sh` |
 
 ## Build
 

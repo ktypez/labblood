@@ -1,6 +1,6 @@
 namespace netmon
 
-// netmon — record lab network blips (gateway vs internet) to
+// netmon -- record lab network blips (gateway vs internet) to
 // ~/.local/state/netmon.log. Blood port of ~/bin/netmon.sh.
 
 fn ping_ok(host: str) -> bool needs { std.sys.Process } {
@@ -36,15 +36,15 @@ fn local_time() -> str needs { std.sys.Clock } {
     let off_s = try { std.sys.Clock.zone_offset(wall)? } catch { _ => 0i64 }
     let local = std.time.Timestamp { ns: wall.ns + off_s * 1_000_000_000i64 }
     let ts = std.time.format_rfc3339(local)
-    if ts.len() >= 19 {
-        let head = ts[0..19].clone()
-        return head.replace("T", " ").clone()
+    if ts.len() >= 19u64 {
+        let head = ts[0u64..19u64].clone(); return head.replace("T", " ").clone()
     }
     ts
 }
 
 fn now_epoch() -> i64 needs { std.sys.Clock } {
-    (std.sys.Clock.wall().ns / 1_000_000_000i64)
+    let wall = std.sys.Clock.wall()
+    wall.ns / 1_000_000_000i64
 }
 
 fn split_ws(s: str) -> Vec<str> {
@@ -53,9 +53,9 @@ fn split_ws(s: str) -> Vec<str> {
     let i: u64 = 0u64
     while i < s.len() {
         let b = s.byte(i)
-        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
             if cur.len() > 0u64 {
-                let tok = try { std.text.from_utf8_slice(cur.view_of())? } catch { _ => "" }
+                let tok = try { std.text.from_utf8_slice(cur.view_of())? } catch { _ => "".clone() }
                 out.push(tok)
                 cur.clear()
             }
@@ -65,7 +65,7 @@ fn split_ws(s: str) -> Vec<str> {
         i = i + 1u64
     }
     if cur.len() > 0u64 {
-        let tok = try { std.text.from_utf8_slice(cur.view_of())? } catch { _ => "" }
+        let tok = try { std.text.from_utf8_slice(cur.view_of())? } catch { _ => "".clone() }
         out.push(tok)
     }
     out
@@ -74,6 +74,30 @@ fn split_ws(s: str) -> Vec<str> {
 fn append_log(path: str, line: str) needs { std.sys.Fs } {
     let cur = try { std.sys.Fs.read_text(path)? } catch { _ => "".clone() }
     let _ = try { std.sys.write_text(path, "${cur}${line}")? } catch { _ => () }
+}
+
+fn count_tunnels() -> u64 needs { std.sys.Process } {
+    let tunnels_out = run_capture("ss".clone(), ["-tnH".clone(), "sport = :3080".clone()])
+    let count: u64 = 0u64
+    for ln in tunnels_out.lines() {
+        if !ln.trim().is_empty() {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+fn get_load() -> str needs { std.sys.Fs } {
+    let load_raw = try { std.sys.Fs.read_text("/proc/loadavg")? } catch { _ => return "?".clone() }
+    let parts = split_ws(load_raw)
+    if parts.len() >= 3u64 {
+        return "${parts[0]} ${parts[1]} ${parts[2]}".clone()
+    }
+    "?".clone()
+}
+
+fn update_heartbeat(path: str, now: i64) needs { std.sys.Fs } {
+    let _ = try { std.sys.write_text(path, "${now}")? } catch { _ => () }
 }
 
 pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
@@ -90,27 +114,21 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } 
     let now = now_epoch()
     let last_hb_raw = try { std.sys.Fs.read_text(last_hb_file)? } catch { _ => "".clone() }
     let last_hb: i64 = try { std.num.parse_i64(last_hb_raw.trim())? } catch { _ => 0i64 }
-    if fail || now - last_hb >= 300i64 {
-        let tunnels_out = run_capture("ss".clone(), ["-tnH".clone(), "sport = :3080".clone()])
-        let tunnel_count: u64 = 0u64
-        for ln in tunnels_out.lines() {
-            if !ln.trim().is_empty() {
-                tunnel_count = tunnel_count + 1u64
-            }
-        }
-        let load_raw = try { std.sys.Fs.read_text("/proc/loadavg")? } catch { _ => "".clone() }
-        let load_parts = split_ws(load_raw)
-        let load = if load_parts.len() >= 3u64 {
-            "${load_parts[0]} ${load_parts[1]} ${load_parts[2]}".clone()
-        } else {
-            "?".clone()
-        }
-        let gw_s = if gw_ok { "OK".clone() } else { "FAIL".clone() }
-        let inet_s = if inet_ok { "OK".clone() } else { "FAIL".clone() }
-        let line = "${local_time()} gw=${gw_s} inet=${inet_s} tunnels_to_3080=${tunnel_count} load=${load}\n"
-        append_log(log, line)
-        if !fail {
-            let _ = try { std.sys.write_text(last_hb_file, "${now}")? } catch { _ => () }
-        }
+    
+    // only log on failure or every 5 minutes
+    if !(fail || now - last_hb >= 300i64) {
+        return
+    }
+    
+    let tunnel_count = count_tunnels()
+    let load = get_load()
+    let gw_s = if gw_ok { "OK".clone() } else { "FAIL".clone() }
+    let inet_s = if inet_ok { "OK".clone() } else { "FAIL".clone() }
+    let line = "${local_time()} gw=${gw_s} inet=${inet_s} tunnels_to_3080=${tunnel_count} load=${load}\n"
+    append_log(log, line)
+    
+    // update heartbeat only on success (gw_ok && inet_ok means !fail)
+    if gw_ok && inet_ok {
+        update_heartbeat(last_hb_file, now)
     }
 }

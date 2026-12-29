@@ -1,6 +1,6 @@
 namespace slpi_off
 
-// slpi-off — stop the SLPI (sensor DSP) remoteproc so it stops crash-looping.
+// slpi-off -- stop the SLPI (sensor DSP) remoteproc so it stops crash-looping.
 // Blood port of ~/scripts/slpi-off.sh.
 
 fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -15,22 +15,35 @@ fn find_slpi() -> Option<str> needs { std.sys.Fs } {
             continue
         }
         let base = "/sys/class/remoteproc/${e.name}"
-        if read_text("${base}/name") is .Some(n) && n == "slpi" {
-            return .Some(base)
+        match read_text("${base}/name") {
+            .Some(n) => {
+                if n == "slpi" {
+                    return .Some(base)
+                }
+            }
+            .None => {}
         }
     }
     .None
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let slpi = "".clone()
+fn stop_slpi(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("slpi-off: stopping ${path}\n")? } catch { _ => () }
+    let _ = try { std.sys.write_text("${path}/state", "stop")? } catch { _ => () }
+}
+
+fn wait_for_slpi() -> str needs { std.sys.Fs, std.sys.Clock } {
     let i: u64 = 0u64
     while i < 30u64 {
         match find_slpi() {
             .Some(r) => {
-                slpi = r
-                if read_text("${r}/state") is .Some(s) && s == "running" {
-                    break
+                match read_text("${r}/state") {
+                    .Some(s) => {
+                        if s == "running" {
+                            return r
+                        }
+                    }
+                    .None => {}
                 }
             }
             .None => {}
@@ -38,25 +51,54 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
         std.sys.Clock.sleep(std.time.seconds(2i64))
         i = i + 1u64
     }
+    "".clone()
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let slpi = wait_for_slpi()
+    
     if slpi.is_empty() {
-        let _ = try { std.sys.Stdio.write_out("slpi-off: no slpi remoteproc present, nothing to do\n")? } catch { _ => () }
-        return 0u8
-    }
-    if read_text("${slpi}/state") is .Some(s) && s == "running" {
-        let _ = try { std.sys.Stdio.write_out("slpi-off: stopping ${slpi}\n")? } catch { _ => () }
-        let _ = try { std.sys.write_text("${slpi}/state", "stop".clone())? } catch { _ => {
-            let _ = try { std.sys.Stdio.write_out("slpi-off: stop failed\n")? } catch { _ => () }
-            return 1u8
-        } }
-    }
-    for _ in 0..6u64 {
-        std.sys.Clock.sleep(std.time.seconds(2i64))
-        if read_text("${slpi}/state") is .Some(s) && s == "running" {
-            let _ = try { std.sys.Stdio.write_out("slpi-off: came back up, stopping again\n")? } catch { _ => () }
-            let _ = try { std.sys.write_text("${slpi}/state", "stop".clone())? } catch { _ => () }
+        // check one more time
+        match find_slpi() {
+            .Some(r) => {
+                // found but not running, that's ok
+                let _ = try { std.sys.Stdio.write_out("slpi-off: found ${r} not running\n")? } catch { _ => () }
+                return 0u8
+            }
+            .None => {
+                let _ = try { std.sys.Stdio.write_out("slpi-off: no slpi remoteproc present, nothing to do\n")? } catch { _ => () }
+                return 0u8
+            }
         }
     }
-    let final_state = read_text("${slpi}/state") ?? "?".clone()
+    
+    // stop it if running
+    match read_text("${slpi}/state") {
+        .Some(s) => {
+            if s == "running" {
+                stop_slpi(slpi.clone())
+            }
+        }
+        .None => {}
+    }
+    
+    // watch for auto-restart and stop again
+    let j: u64 = 0u64
+    while j < 6u64 {
+        std.sys.Clock.sleep(std.time.seconds(2i64))
+        match read_text("${slpi}/state") {
+            .Some(s) => {
+                if s == "running" {
+                    let _ = try { std.sys.Stdio.write_out("slpi-off: came back up, stopping again\n")? } catch { _ => () }
+                    stop_slpi(slpi.clone())
+                }
+            }
+            .None => {}
+        }
+        j = j + 1u64
+    }
+    
+    let final_state = read_text("${slpi}/state") ?? "unknown".clone()
     let _ = try { std.sys.Stdio.write_out("slpi-off: final state ${final_state}\n")? } catch { _ => () }
     0u8
 }
